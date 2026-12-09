@@ -42,3 +42,38 @@ def test_Fast4DReg_widget():
 
     # Close viewer
     viewer.close()
+
+
+def test_widget_explains_problems_before_running(tmp_path):
+    """The status line says why a setting will not work, without running."""
+    import numpy as np
+
+    viewer = napari.Viewer(show=False)
+    widget = Fast4DReg_widget(viewer)
+    viewer.window.add_dock_widget(widget)
+    layer = viewer.add_image(np.zeros((4, 32, 32), np.uint8), name="tyx")
+    widget.reset_choices()
+    widget.image_layer.value = layer
+    widget.output_path.value = str(tmp_path)
+
+    # Z correction on data without a Z axis -> explained, not silent
+    widget.axes.value = "TYX"
+    widget.correct_z.value = True
+    assert "no Z axis" in widget.status_label.value
+
+    # Axis order that does not match the data
+    widget.axes.value = "TZYX"
+    assert widget.status_label.value.startswith("Cannot run:")
+    assert "3 dimensions" in widget.status_label.value
+
+    # Rotation switched on without any plane -> error instead of silently off
+    widget.axes.value = "TYX"
+    widget.correct_rotation.value = True
+    for w in (widget.rotate_xy, widget.rotate_zx, widget.rotate_zy):
+        w.value = False
+    assert "no rotation plane is selected" in widget.status_label.value
+    widget._on_run_clicked()
+    assert widget.status_label.value.startswith("Error:")
+    assert widget.run_btn.enabled
+
+    viewer.close()

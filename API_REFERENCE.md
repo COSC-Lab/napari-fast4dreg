@@ -94,14 +94,14 @@ xy_drift = result['xy_drift']
 | `ref_channel` | int/str/list/tuple | 0 | Reference channel(s): int (e.g., `0`), list (e.g., `[0,1,5]`), comma-separated string (e.g., `"0,1,5"`), space-separated (e.g., `"0 1 5"`) |
 | `output_dir` | str/Path | "./fast4dreg_output" | Output directory |
 | `correct_xy` | bool | True | Apply XY drift correction |
-| `correct_z` | bool | True | Apply Z drift correction |
-| `correct_rotation` | bool | False | Correct rotation (estimated sequentially: XY→ZX→ZY) |
+| `correct_z` | bool | True | Apply Z drift correction (skipped with a warning if the data has no Z axis or one plane) |
+| `correct_rotation` | bool | False | Correct rotation in `rotation_planes` (estimated sequentially: XY→ZX→ZY); error if no plane is given |
 | `crop_output` | bool | False | Crop invalid regions |
 | `projection_type` | str | 'average' | 'average', 'max', 'median', 'min' |
 | `reference_mode` | str | 'relative' | 'relative' or 'first_frame' |
 | `normalize_channels` | bool | False | Normalize multi-channel reference |
-| `progress_callback` | callable | None | Function for progress updates |
-| `return_drifts` | bool | True | Include drift data in result |
+| `progress_callback` | callable | None | Called with each status message; warnings start with `"Warning: "` |
+| `return_drifts` | bool | True | Include drift data in result (`registered_image`, `output_path` and `notes` are always included) |
 | `keep_temp_files` | bool | False | Keep `<output_name>_tmp/` |
 
 Keyword-only (new in 0.3):
@@ -138,8 +138,10 @@ Dictionary containing:
     'confidence': dict,              # per-frame confidence of each estimate
     'crop_box': (lo, hi),            # output region in input voxels (zyx)
     'files': dict,                   # csv / transforms / plot paths
-    'notes': list,                   # warnings raised during the run
     'device': str,                   # device used
+    'elapsed_s': float,              # run time in seconds
+    # always:
+    'notes': list,                   # warnings issued during the run (see below)
 }
 ```
 
@@ -227,6 +229,7 @@ result = register_image(
 
 ```python
 def show_progress(msg):
+    # warnings arrive here too, as "Warning: ..."
     print(f"[{datetime.now()}] {msg}")
 
 result = register_image(
@@ -434,6 +437,58 @@ mip = registered.max(axis=2).compute()
 # View in napari (napari accepts dask arrays directly)
 import napari
 viewer = napari.view_image(registered)
+```
+
+## Errors and Warnings
+
+Settings are checked against the data before anything is read or written. The widget uses the same checks and messages.
+
+### Errors (the run does not start)
+
+`register_image` raises `ValueError` (or `FileNotFoundError` from `register_image_from_file`) with a message that says what to change:
+
+| Cause | Example message |
+|---|---|
+| Axis order does not match the data | `Invalid axis order 'TZYX' for this image: the image has 3 dimensions (shape (4, 32, 32)) but the axis order has 4 letters. Give one letter per dimension, e.g. 'ZYX' (one volume) or 'TYX' (2D time-lapse).` |
+| Bad axis letters, duplicates, no Y/X | `Invalid axis order 'TZDC': unknown letter(s) D. Use only C (channel), T (time), Z, Y and X…` |
+| Reference channel does not exist | `Reference channel(s) [1] do not exist. The data has a single channel, so the only valid reference channel is 0. The axis order 'TZYX' has no C: if the image has several channels, add C at the right position.` |
+| Rotation on, no plane | `Rotation correction is switched on, but no rotation plane is selected…` |
+| Unknown option value | `Unknown projection type 'sum'. Use one of: average, max, median, min.` (same for `reference_mode`, `rotation_planes`) |
+| Out-of-range numbers | `max_rotation_deg` (0–90], `min_axial_planes` ≥ 2, `num_workers` ≥ 1, `output_chunks` three positive ints |
+| Voxel size | `Voxel size must be three positive numbers in z, y, x order, e.g. '2.0, 0.5, 0.5'…` |
+| Device | `Device 'cuda' is not available on this computer. Available: cpu. The installed PyTorch is a CPU-only build; …` |
+| Output folder | `The output folder '…' is not writable…` / `…is a file, not a folder` |
+| Pixel type | `The image is boolean (a mask)…` / `Unsupported pixel type complex64…` |
+| File | `Image file not found: '…'` / `Unsupported file format '.czi'…` |
+| Crop impossible | `No output region is valid for every frame… Largest estimated drift (z, y, x): […] pixels…` |
+
+### Warnings (the run continues)
+
+When a requested correction is skipped or changed, Fast4DReg issues a `Fast4DRegWarning` (a `UserWarning`), sends the text to `progress_callback` prefixed with `"Warning: "`, and lists it in `result["notes"]`:
+
+| Situation | What happens |
+|---|---|
+| `correct_z=True` but no Z axis / one plane | Z correction skipped: *"Z drift correction skipped: the data has no Z axis (axis order 'TYX'). If the image has z-planes, add Z to the axis order."* |
+| ZX/ZY rotation without Z, or Z < `min_axial_planes` | Those planes are skipped (XY rotation still runs) |
+| ZX/ZY rotation without `voxel_size` | Cubic voxels assumed |
+| Single timepoint | Output is a copy; hint to check the T axis |
+| Reference channel empty/uniform in some frames | Their drift is treated as 0 |
+| Rotation estimate > `max_rotation_deg` or confidence < `min_rotation_confidence` | Set to 0 |
+| No correction enabled; `normalize_channels` with one reference | Setting has no effect |
+| GPU estimation fails mid-run | Continues on the CPU |
+
+```python
+import warnings
+from napari_fast4dreg import Fast4DRegWarning, register_image
+
+result = register_image(image, axis_order="TYX", correct_z=True)
+for note in result["notes"]:
+    print(note)
+
+# or make them errors, e.g. in a batch pipeline:
+with warnings.catch_warnings():
+    warnings.simplefilter("error", Fast4DRegWarning)
+    register_image(image, axis_order="TZYX")
 ```
 
 ## Tips

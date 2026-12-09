@@ -36,11 +36,16 @@ def parse_voxel_size(voxel_size):
         if not parts:
             return None
         voxel_size = parts
-    vals = tuple(float(v) for v in voxel_size)
+    msg = ("Voxel size must be three positive numbers in z, y, x order, e.g. "
+           f"'2.0, 0.5, 0.5' or (2.0, 0.5, 0.5); got {voxel_size!r}.")
+    try:
+        vals = tuple(float(v) for v in voxel_size)
+    except (TypeError, ValueError):
+        raise ValueError(msg) from None
     if len(vals) == 2:          # (y, x) for 2D data
         vals = (1.0, *vals)
     if len(vals) != 3 or any(not math.isfinite(v) or v <= 0 for v in vals):
-        raise ValueError(f"voxel_size must be three positive numbers (z, y, x), got {voxel_size!r}")
+        raise ValueError(msg)
     return vals
 
 
@@ -200,7 +205,9 @@ def read_image(filepath):
     TIFF / OME-TIFF (tifffile), NumPy ``.npy`` (memory-mapped) and Zarr v2/v3
     including OME-Zarr groups (the first resolution level is used).
     """
-    path = Path(filepath)
+    path = Path(filepath).expanduser()
+    if not path.exists():
+        raise FileNotFoundError(f"Image file not found: '{path}'.")
     suffix = path.suffix.lower()
 
     if suffix in (".tif", ".tiff"):
@@ -236,8 +243,11 @@ def read_image(filepath):
             else:
                 keys = sorted(node.array_keys())
                 if not keys:
-                    raise ValueError(f"No arrays found in zarr group {path}")
+                    raise ValueError(f"The zarr store '{path}' contains no image arrays.")
                 node = node[keys[0]]
         return da.from_zarr(node), voxel, unit
 
-    raise ValueError(f"Unsupported file format: {path.suffix}")
+    raise ValueError(
+        f"Unsupported file format '{path.suffix}' ({path.name}). Fast4DReg reads "
+        ".tif/.tiff (incl. OME-TIFF), .npy and .zarr (incl. OME-Zarr). Convert the "
+        "file, or open it in napari and use the widget.")

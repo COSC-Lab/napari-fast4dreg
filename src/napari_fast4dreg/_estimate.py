@@ -73,6 +73,8 @@ def _shift_from_cross_power(product: torch.Tensor, upsample_factor: int):
     """
     shape = np.array(product.shape)
     cc = torch.fft.ifftn(product).abs()
+    if not float(cc.max().item()) > 0:      # empty / uniform frame: nothing to measure
+        return np.zeros(len(shape)), 0.0
     peak = int(torch.argmax(cc).item())
     conf = float(((cc.max() - cc.mean()) / (cc.std() + 1e-12)).item())
     maxima = np.array(np.unravel_index(peak, tuple(shape)), dtype=float)

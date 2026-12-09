@@ -25,7 +25,6 @@ import shutil
 import time
 import warnings
 from concurrent.futures import ThreadPoolExecutor
-from pathlib import Path
 
 import dask
 import dask.array as da
@@ -50,35 +49,21 @@ from ._io import (
     parse_voxel_size,
 )
 from ._resample import DEFAULT_TILE, project, resample_volume
+from ._validation import (
+    Fast4DRegWarning,
+    check_dtype,
+    check_options,
+    check_output_dir,
+    parse_ref_channels,
+    plan_corrections,
+)
 
-__all__ = ["run_registration", "parse_ref_channels"]
-
-PROJECTIONS = ("average", "max", "median", "min")
-MODES = ("relative", "first_frame")
+__all__ = ["run_registration", "parse_ref_channels", "Fast4DRegWarning"]
 
 
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-
-def parse_ref_channels(ref_channel, n_channels=None):
-    """0, [0, 2], (0, 2), "0,2" or "0 2" -> [0, 2]."""
-    if isinstance(ref_channel, str):
-        text = ref_channel.strip().strip("[]()")
-        parts = [p for p in text.replace(",", " ").split() if p]
-        chans = [int(p) for p in parts]
-    elif isinstance(ref_channel, (list, tuple, np.ndarray)):
-        chans = [int(c) for c in ref_channel]
-    else:
-        chans = [int(ref_channel)]
-    if not chans:
-        raise ValueError("ref_channel is empty")
-    if n_channels is not None:
-        bad = [c for c in chans if c < 0 or c >= n_channels]
-        if bad:
-            raise ValueError(f"Reference channel(s) {bad} out of range for {n_channels} channel(s)")
-    return chans
-
 
 def proxy_factors(shape_zyx, voxel, budget, min_samples=64):
     """Integer block-mean factors so the proxy has <= ``budget`` voxels.
@@ -206,7 +191,8 @@ class _EstimationDevice:
         except (RuntimeError, NotImplementedError) as exc:
             if self.device.type == "cpu":
                 raise
-            self._note(f"Estimation on {self.device} failed ({exc}); continuing on CPU.")
+            self._note(f"Drift estimation on {self.device} failed ({exc}); "
+                       "continuing on the CPU (slower, same result).")
             self.device = torch.device("cpu")
             return fn(*args, device=self.device, **kwargs)
 
@@ -273,58 +259,75 @@ def run_registration(
 ):
     t_start = time.time()
     notes = []
+    pending = []
 
     def note(message):
         notes.append(message)
-        warnings.warn(message, stacklevel=3)
+        pending.append(message)
+        warnings.warn(message, Fast4DRegWarning, stacklevel=3)
 
-    # ---- validate parameters -------------------------------------------------
-    projection_type = str(projection_type).lower()
-    if projection_type not in PROJECTIONS:
-        raise ValueError(f"Unknown projection type: {projection_type!r} (use one of {PROJECTIONS})")
-    reference_mode = str(reference_mode).lower().replace(" ", "_")
-    if reference_mode not in MODES:
-        raise ValueError(f"Unknown reference mode: {reference_mode!r} (use one of {MODES})")
-    planes = [p.lower() for p in (rotation_planes or ())]
-    unknown = set(planes) - set(tf.PLANE_AXES)
-    if unknown:
-        raise ValueError(f"Unknown rotation plane(s) {sorted(unknown)}; use 'xy', 'zx', 'zy'")
+    def flush_notes(event):
+        # Warnings are also sent as progress messages so the widget status and
+        # progress_callback show them while the run continues.
+        while pending:
+            step, total, _ = event
+            yield (step, total, f"Warning: {pending.pop(0)}")
 
-    data_ctzyx, _, _ = convert_to_ctzyx(da.asarray(image), axis_order)
-    input_shape = tuple(da.asarray(image).shape)
+    # ---- validate everything before touching the data --------------------------
+    projection_type, reference_mode, planes = check_options(
+        projection_type=projection_type, reference_mode=reference_mode,
+        rotation_planes=rotation_planes, correct_rotation=correct_rotation,
+        max_rotation_deg=max_rotation_deg, min_axial_planes=min_axial_planes,
+        min_rotation_confidence=min_rotation_confidence, num_workers=num_workers,
+        output_chunks=output_chunks, tile_shape=tile_shape)
+    if not str(output_name).strip() or any(ch in str(output_name) for ch in "/\\:"):
+        raise ValueError(
+            f"Output name {output_name!r} must be a plain name without folders, e.g. "
+            "'registered' (set the folder with output_dir).")
+
+    if image is None:
+        raise ValueError("No image given. Select an image layer or pass an array.")
+    image = da.asarray(image)
+    input_shape = tuple(image.shape)
+    if image.ndim < 2 or image.ndim > 5:
+        raise ValueError(
+            f"The image has {image.ndim} dimension(s) (shape {input_shape}); Fast4DReg "
+            "needs 2 to 5 dimensions (YX up to TZCYX).")
+    if any(s == 0 for s in input_shape):
+        raise ValueError(f"The image is empty (shape {input_shape}).")
+    dtype = check_dtype(image.dtype)
+
+    data_ctzyx, _, _ = convert_to_ctzyx(image, axis_order)
     if swap_channels_and_time:
         data_ctzyx = da.swapaxes(data_ctzyx, 0, 1)
     data = da.swapaxes(data_ctzyx, 0, 1)              # TCZYX
     n_t, n_c, n_z, n_y, n_x = (int(s) for s in data.shape)
     in_shape = (n_z, n_y, n_x)
-    dtype = np.dtype(data.dtype)
-    refs = parse_ref_channels(ref_channel, n_c)
+    refs = parse_ref_channels(ref_channel, n_c, axis_order=axis_order,
+                              channels_are_time=swap_channels_and_time)
 
     voxel = parse_voxel_size(voxel_size)
     voxel_known = voxel is not None
     voxel = voxel or (1.0, 1.0, 1.0)
+
+    correct_xy, correct_z, rot_planes, plan_notes = plan_corrections(
+        shape_tczyx=data.shape, axis_order=str(axis_order), correct_xy=correct_xy,
+        correct_z=correct_z, rot_planes=planes if correct_rotation else [],
+        min_axial_planes=int(min_axial_planes), voxel_known=voxel_known,
+        normalize_channels=normalize_channels, n_refs=len(refs),
+        channels_are_time=swap_channels_and_time)
+    for message in plan_notes:
+        note(message)
+    axial = [p for p in rot_planes if p in ("zx", "zy")]
 
     dev = resolve_device(device)
     caps = probe(dev.id)
     est = _EstimationDevice(dev.torch_device if caps.fft else torch.device("cpu"), note)
     workers = int(num_workers or default_num_workers())
     torch.set_num_threads(max(1, available_cpus()))
-    tile = tuple(tile_shape) if tile_shape else DEFAULT_TILE
+    tile = tuple(int(v) for v in tile_shape) if tile_shape else DEFAULT_TILE
 
-    if correct_z and n_z < 2:
-        correct_z = False
-    rot_planes = list(planes) if correct_rotation else []
-    if any(p in ("zx", "zy") for p in rot_planes):
-        if n_z < min_axial_planes:
-            note(f"Skipping ZX/ZY rotation: the stack has {n_z} z-plane(s), "
-                 f"fewer than min_axial_planes={min_axial_planes}.")
-            rot_planes = [p for p in rot_planes if p == "xy"]
-        elif not voxel_known:
-            note("voxel_size not given: assuming isotropic voxels for ZX/ZY rotation.")
-    axial = [p for p in rot_planes if p in ("zx", "zy")]
-
-    output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
+    output_dir = check_output_dir(output_dir)
     tmp = output_dir / f"{output_name}_tmp"
     if tmp.exists():
         shutil.rmtree(tmp)
@@ -333,9 +336,11 @@ def run_registration(
     norm_pass = normalize_channels and len(refs) > 1
     n_stages = 4 + int(norm_pass) + int(bool(rot_planes)) * 2
     progress = _Progress(n_stages)
-    yield progress.event(0, (
+    start = progress.event(0, (
         f"Converting to dask array: {axis_order} {input_shape} -> TCZYX {data.shape}; "
         f"device {dev.label}; {workers} worker(s)"))
+    yield start
+    yield from flush_notes(start)
 
     vol_f32 = n_z * n_y * n_x * 4
     io_workers = _volume_workers(vol_f32 * (len(refs) + 3), workers)
@@ -392,6 +397,16 @@ def run_registration(
     yield from _run_dask(progress, "Reading input and computing projections",
                          lambda: da.store(sources, targets, lock=False), io_workers)
 
+    if n_t > 1 and (correct_xy or correct_z or rot_planes):
+        flat = [t for t in range(n_t) if not np.ptp(np.asarray(pxy_arr[t])) > 0]
+        if flat:
+            what = "timepoint(s)" if not swap_channels_and_time else "channel(s)"
+            shown = flat if len(flat) <= 10 else [*flat[:10], "..."]
+            note(f"The reference channel {refs} is empty or uniform in {what} {shown}: "
+                 "their drift cannot be measured and is treated as 0. Check that "
+                 "ref_channel and the axis order are correct.")
+            yield from flush_notes(progress.event(0, "Checked reference signal"))
+
     # ---- pass 2: rotation -----------------------------------------------------
     alpha = np.zeros(n_t)
     beta = np.zeros(n_t)
@@ -446,10 +461,15 @@ def run_registration(
                     rot_pair("zy", (pvox[0], pvox[1])), 0.0)
                 yield progress.event(0.9, "Estimated ZY plane rotation (gamma)")
         if rejected:
-            note(f"{len(rejected)} rotation estimate(s) rejected and set to 0 "
-                 f"(|angle| > {max_rotation_deg} deg or confidence < "
-                 f"{min_rotation_confidence}): {rejected}")
-        yield progress.event(1.0, "Rotation estimated")
+            note(f"{len(rejected)} rotation estimate(s) were implausible and set to 0 "
+                 f"(|angle| > {max_rotation_deg} deg per frame or confidence < "
+                 f"{min_rotation_confidence}); (plane, angle, confidence): {rejected}. "
+                 "Large angles usually mean the sample does not rotate and the "
+                 "estimate is noise; raise max_rotation_deg only if the sample "
+                 "really turns that much between frames.")
+        done = progress.event(1.0, "Rotation estimated")
+        yield done
+        yield from flush_notes(done)
         progress.next()
 
     rotated = bool(np.any(alpha) or np.any(beta) or np.any(gamma))
@@ -495,7 +515,14 @@ def run_registration(
     ])
     mats_full = [tf.to_voxel(A, voxel) for A in transforms]
     if crop_output:
-        lo, hi = tf.valid_output_box(mats_full, in_shape)
+        try:
+            lo, hi = tf.valid_output_box(mats_full, in_shape)
+        except ValueError as exc:
+            max_shift = np.abs(shift / np.asarray(voxel)).max(axis=0).round(1)
+            raise ValueError(
+                f"{exc} Largest estimated drift (z, y, x): {max_shift.tolist()} "
+                f"pixels for an image of {list(in_shape)}. Run without crop_output "
+                "and inspect the drift table.") from None
     else:
         lo, hi = np.zeros(3, int), np.asarray(in_shape, int)
     out_shape = tuple(int(b - a) for a, b in zip(lo, hi))
@@ -571,7 +598,9 @@ def run_registration(
             _plot(files["plot"], df, f"Fast4DReg drift: {output_name}")
         except Exception as exc:  # noqa: BLE001
             note(f"Could not draw drift plot: {exc}")
-        yield progress.event(0.5, "Exported drift table, transforms and plot")
+        exported = progress.event(0.5, "Exported drift table, transforms and plot")
+        yield exported
+        yield from flush_notes(exported)
 
     if not keep_temp_files:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -584,7 +613,11 @@ def run_registration(
     reg = revert_to_original_axis_order(reg, axis_order)
 
     elapsed = time.time() - t_start
-    yield (progress.n * 100, progress.n * 100, f"Registration complete in {elapsed:.1f} s")
+    final = (progress.n * 100, progress.n * 100, "")
+    yield from flush_notes(final)
+    suffix = f" with {len(notes)} warning(s)" if notes else ""
+    yield (progress.n * 100, progress.n * 100,
+           f"Registration complete in {elapsed:.1f} s{suffix}")
 
     return {
         "registered_image": reg,

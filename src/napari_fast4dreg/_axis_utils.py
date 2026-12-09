@@ -15,18 +15,24 @@ def parse_axis_order(axis_string):
     Returns:
         tuple: (normalized_order_string, has_channel, has_time, has_z)
     """
+    raw = axis_string
+    if not isinstance(axis_string, str) or not axis_string.strip():
+        raise ValueError(
+            "Invalid axis order: it is empty. Give one letter per image dimension, "
+            "e.g. 'TZYX' or 'TZCYX'.")
     axis_string = axis_string.upper().strip()
 
-    # Validate characters
-    valid_chars = set("CTZYX")
-    if not all(c in valid_chars for c in axis_string):
+    bad = sorted({c for c in axis_string if c not in "CTZYX"})
+    if bad:
         raise ValueError(
-            f"Invalid axis order: {axis_string}. Use only C, T, Z, Y, X"
-        )
+            f"Invalid axis order '{raw}': unknown letter(s) {', '.join(bad)}. "
+            "Use only C (channel), T (time), Z, Y and X, e.g. 'TZYX' or 'TZCYX'.")
 
-    # Check for duplicates
-    if len(axis_string) != len(set(axis_string)):
-        raise ValueError(f"Duplicate axes in: {axis_string}")
+    dupes = sorted({c for c in axis_string if axis_string.count(c) > 1})
+    if dupes:
+        raise ValueError(
+            f"Invalid axis order '{raw}': {', '.join(dupes)} appears more than once. "
+            "Each axis may appear only once.")
 
     has_c = "C" in axis_string
     has_t = "T" in axis_string
@@ -36,7 +42,10 @@ def parse_axis_order(axis_string):
 
     # Y and X should always be present
     if not (has_y and has_x):
-        raise ValueError(f"Axis order must contain Y and X: {axis_string}")
+        missing = " and ".join(a for a, ok in (("Y", has_y), ("X", has_x)) if not ok)
+        raise ValueError(
+            f"Invalid axis order '{raw}': it has no {missing}. Fast4DReg needs "
+            "2D images or volumes, so Y and X are required.")
 
     return axis_string, has_c, has_t, has_z
 
@@ -54,11 +63,8 @@ def convert_to_ctzyx(img, axis_string):
     Returns:
         Tuple of (converted_image, single_channel_mode, original_length)
     """
-    axis_string = axis_string.upper().strip()
-    original_length = len(axis_string)
-
-    # Parse axis string
     axis_order, has_c, has_t, has_z = parse_axis_order(axis_string)
+    original_length = len(axis_order)
 
     single_channel_mode = False
     # Convert to dask array early for reliable operations
@@ -66,10 +72,13 @@ def convert_to_ctzyx(img, axis_string):
 
     # Handle different input shapes and convert to CTZYX
     if len(data.shape) != original_length:
+        from ._validation import example_axis_orders
+
         raise ValueError(
-            f"Shape mismatch: Image has {len(data.shape)} dimensions but "
-            f"axis order '{axis_order}' specifies {original_length} dimensions"
-        )
+            f"Invalid axis order '{axis_order}' for this image: the image has "
+            f"{data.ndim} dimensions (shape {tuple(data.shape)}) but the axis order "
+            f"has {original_length} letters. Give one letter per dimension, e.g. "
+            f"{example_axis_orders(data.ndim)}.")
 
     # Find positions of each axis in input
     axis_pos = {axis: i for i, axis in enumerate(axis_order)}

@@ -3,6 +3,7 @@ __tag__ = "v0.3.0"
 
 from ._device import get_device, list_devices, set_device
 from ._fast4Dreg_functions import get_gpu_info, set_gpu_acceleration
+from ._validation import Fast4DRegWarning
 from .api import fast4dreg, register, register_image, register_image_from_file
 
 try:
@@ -25,4 +26,5 @@ __all__ = (
     "get_device",
     "set_gpu_acceleration",
     "get_gpu_info",
+    "Fast4DRegWarning",
 )

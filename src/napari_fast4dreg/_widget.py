@@ -4,16 +4,27 @@ thread with a progress bar.
 """
 from __future__ import annotations
 
+import re
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+import dask.array as da
 import napari.layers
 from magicgui.widgets import Container, ProgressBar, PushButton, create_widget
 from napari.qt.threading import thread_worker
+from napari.utils.notifications import show_error, show_info, show_warning
 
+from ._axis_utils import convert_to_ctzyx
 from ._device import list_devices, resolve_device
+from ._io import parse_voxel_size
 from ._pipeline import run_registration
+from ._validation import (
+    check_dtype,
+    check_options,
+    parse_ref_channels,
+    plan_corrections,
+)
 
 if TYPE_CHECKING:
     import napari
@@ -25,6 +36,22 @@ _DEFAULT_OUTPUT_PATH = str(Path.home() / "fast4dreg_output")
 def _registration_worker(image, params):
     result = yield from run_registration(image, **params)
     return result
+
+
+def _layer_array(layer):
+    """The full-resolution data of a layer, with a clear error for RGB."""
+    if getattr(layer, "rgb", False):
+        raise ValueError(
+            f"Layer '{layer.name}' is an RGB image. Split it into channels first "
+            "(right-click the layer > Split RGB) and register the resulting stack.")
+    data = layer.data
+    if getattr(layer, "multiscale", False):
+        data = data[0]
+    return data
+
+
+def _safe_name(name):
+    return re.sub(r"[^\w.-]+", "_", str(name)).strip("_") or "image"
 
 
 def _fmt_duration(seconds):
@@ -142,6 +169,11 @@ class Fast4DRegWidget(Container):
 
         self.image_layer.changed.connect(self._on_layer_changed)
         self.axes.changed.connect(self._on_layer_changed)
+        for w in (self.correct_z, self.correct_rotation, self.rotate_xy, self.rotate_zx,
+                  self.rotate_zy, self.min_axial_planes, self.ref_channel,
+                  self.multichannel_mode):
+            w.changed.connect(self._update_hint)
+        self.correct_rotation.changed.connect(self._sync_rotation_widgets)
 
         self.extend([
             self.image_layer, self.axes, self.voxel_size, self.ref_channel,
@@ -152,6 +184,7 @@ class Fast4DRegWidget(Container):
             self.device, self.refresh_devices_btn, self.status_label, self.progress_bar,
             self.run_btn,
         ])
+        self._sync_rotation_widgets()
         self._on_layer_changed()
 
     # ---- devices -------------------------------------------------------------
@@ -178,14 +211,78 @@ class Fast4DRegWidget(Container):
 
     def _on_layer_changed(self, *_):
         layer = self.image_layer.value
+        if layer is not None:
+            axes = str(self.axes.value).upper().strip()
+            scale = list(getattr(layer, "scale", []))
+            if len(axes) == len(scale):
+                vox = [float(scale[axes.index(a)]) if a in axes else 1.0 for a in "ZYX"]
+                self.voxel_size.value = ", ".join(f"{v:g}" for v in vox)
+        self._update_hint()
+
+    def _sync_rotation_widgets(self, *_):
+        on = bool(self.correct_rotation.value)
+        for w in (self.rotate_xy, self.rotate_zx, self.rotate_zy, self.max_rotation,
+                  self.min_axial_planes):
+            w.enabled = on
+
+    def _check(self):
+        """Validate the settings against the selected layer without reading data.
+
+        Returns (params, warnings); raises ValueError with a user-facing message.
+        """
+        layer = self.image_layer.value
         if layer is None:
+            raise ValueError("No image layer selected. Open an image and pick it "
+                             "under 'Image Layer'.")
+        arr = _layer_array(layer)
+        # A lazy placeholder: same shape/dtype, no hashing or reading of the data.
+        data = da.empty(tuple(arr.shape), dtype=arr.dtype, chunks=-1)
+        params = self._params()
+        _, _, planes = check_options(
+            projection_type=params["projection_type"],
+            reference_mode=params["reference_mode"],
+            rotation_planes=params["rotation_planes"],
+            correct_rotation=params["correct_rotation"],
+            max_rotation_deg=params["max_rotation_deg"],
+            min_axial_planes=params["min_axial_planes"],
+            min_rotation_confidence=6.0, num_workers=None, output_chunks=None,
+            tile_shape=None)
+        check_dtype(data.dtype)
+        ctzyx, _, _ = convert_to_ctzyx(data, params["axis_order"])
+        if params["swap_channels_and_time"]:
+            ctzyx = da.swapaxes(ctzyx, 0, 1)
+        n_c, n_t, n_z, n_y, n_x = ctzyx.shape
+        refs = parse_ref_channels(params["ref_channel"], n_c, axis_order=params["axis_order"],
+                                  channels_are_time=params["swap_channels_and_time"])
+        parse_voxel_size(params["voxel_size"])
+        *_, notes = plan_corrections(
+            shape_tczyx=(n_t, n_c, n_z, n_y, n_x), axis_order=params["axis_order"],
+            correct_xy=params["correct_xy"], correct_z=params["correct_z"],
+            rot_planes=planes if params["correct_rotation"] else [],
+            min_axial_planes=params["min_axial_planes"], voxel_known=True,
+            normalize_channels=params["normalize_channels"], n_refs=len(refs),
+            channels_are_time=params["swap_channels_and_time"])
+        return params, notes
+
+    def _update_hint(self, *_):
+        """Show in the status line what is wrong or will be skipped, before running."""
+        if getattr(self, "_worker", None) is not None:
             return
-        axes = str(self.axes.value).upper().strip()
-        scale = list(getattr(layer, "scale", []))
-        if len(axes) != len(scale):
+        if self.image_layer.value is None:
+            self.status_label.value = "Ready: select an image layer"
             return
-        vox = [float(scale[axes.index(a)]) if a in axes else 1.0 for a in "ZYX"]
-        self.voxel_size.value = ", ".join(f"{v:g}" for v in vox)
+        try:
+            _, notes = self._check()
+        except Exception as exc:  # noqa: BLE001
+            self.status_label.value = f"Cannot run: {exc}"
+            self.status_label.tooltip = str(exc)
+            return
+        if notes:
+            self.status_label.value = f"Note: {notes[0]}"
+            self.status_label.tooltip = "\n\n".join(notes)
+        else:
+            self.status_label.value = "Ready"
+            self.status_label.tooltip = ""
 
     # ---- run -------------------------------------------------------------------
 
@@ -196,10 +293,10 @@ class Fast4DRegWidget(Container):
             "axis_order": str(self.axes.value).upper().strip(),
             "ref_channel": self.ref_channel.value,
             "output_dir": self.output_path.value,
-            "output_name": f"{self.image_layer.value.name}_registered",
+            "output_name": f"{_safe_name(self.image_layer.value.name)}_registered",
             "correct_xy": self.correct_xy.value,
             "correct_z": self.correct_z.value,
-            "correct_rotation": self.correct_rotation.value and bool(planes),
+            "correct_rotation": bool(self.correct_rotation.value),
             "rotation_planes": planes,
             "crop_output": self.crop_output.value,
             "projection_type": self.projection_type.value.lower(),
@@ -214,15 +311,12 @@ class Fast4DRegWidget(Container):
         }
 
     def _on_run_clicked(self):
-        layer = self.image_layer.value
-        if layer is None:
-            self.status_label.value = "Error: no image layer selected"
-            return
         try:
-            params = self._params()
+            params, _ = self._check()
         except Exception as exc:  # noqa: BLE001
-            self.status_label.value = f"Error: {exc}"
+            self._report_error(exc)
             return
+        layer = self.image_layer.value
 
         self.run_btn.enabled = False
         self.status_label.value = "Starting registration..."
@@ -230,16 +324,24 @@ class Fast4DRegWidget(Container):
         self.start_time = time.time()
         self._layer_name = layer.name
         self._layer_scale = tuple(layer.scale)
+        self._warnings = []
 
-        worker = _registration_worker(layer.data, params)
+        worker = _registration_worker(_layer_array(layer), params)
         worker.yielded.connect(self._on_progress)
         worker.returned.connect(self._on_complete)
         worker.errored.connect(self._on_error)
-        worker.start()
+        worker.finished.connect(self._on_finished)
         self._worker = worker
+        worker.start()
 
     def _on_progress(self, event):
         step, total, message = event
+        if message.startswith("Warning: "):
+            text = message[len("Warning: "):]
+            self._warnings.append(text)
+            print(f"[fast4dreg] Warning: {text}")
+            show_warning(f"Fast4DReg: {text}")
+            return
         frac = step / total if total else 0.0
         self.progress_bar.value = int(frac * 100)
         elapsed = time.time() - self.start_time
@@ -251,23 +353,42 @@ class Fast4DRegWidget(Container):
 
     def _on_complete(self, result):
         self.progress_bar.value = 100
-        self.run_btn.enabled = True
         total = _fmt_duration(time.time() - self.start_time)
         notes = result.get("notes") or []
-        suffix = f" | {len(notes)} warning(s), see console" if notes else ""
-        self.status_label.value = f"Registration complete ({total}){suffix}"
-        for n in notes:
-            print(f"[fast4dreg] {n}")
+        if notes:
+            self.status_label.value = (
+                f"Done ({total}) with {len(notes)} warning(s): hover for details")
+            self.status_label.tooltip = "\n\n".join(notes)
+        else:
+            self.status_label.value = f"Registration complete ({total})"
+            self.status_label.tooltip = ""
+        show_info(f"Fast4DReg: registered image written to {result['output_path']}")
         if self.viewer is not None:
             self.viewer.add_image(
                 result["registered_image"], name=f"{self._layer_name}_registered",
                 scale=self._layer_scale)
 
     def _on_error(self, error):
-        self.status_label.value = f"Error: {error}"
-        self.run_btn.enabled = True
         self.progress_bar.value = 0
+        self._report_error(error)
+
+    def _on_finished(self):
+        self.run_btn.enabled = True
+        self._worker = None
+
+    def _report_error(self, error):
+        if isinstance(error, (ValueError, FileNotFoundError)):
+            text = str(error)               # user-facing message from validation
+        elif isinstance(error, MemoryError):
+            text = ("Out of memory. Close other programs, choose a smaller dataset, or "
+                    "run with fewer workers (API: num_workers=...).")
+        else:
+            text = (f"Unexpected error ({type(error).__name__}: {error}). See the "
+                    "console for details and report it on GitHub with the traceback.")
+        self.status_label.value = f"Error: {text}"
+        self.status_label.tooltip = text
         print(f"[fast4dreg] Registration failed: {error!r}")
+        show_error(f"Fast4DReg: {text}")
 
 
 def Fast4DReg_widget(napari_viewer=None):

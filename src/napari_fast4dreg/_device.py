@@ -201,6 +201,20 @@ def _normalise_spec(spec: str | None) -> str:
     return spec
 
 
+def _install_hint(spec: str) -> str:
+    family = spec.split(":")[0]
+    if family in ("cuda", "gpu"):
+        built = "a CUDA/ROCm build" if (torch.version.cuda or torch.version.hip) else "a CPU-only build"
+        return (f"The installed PyTorch is {built}; for an NVIDIA GPU install a CUDA "
+                "wheel, for AMD a ROCm wheel (see the README, 'GPU acceleration'), and "
+                "check that the driver works (nvidia-smi / rocm-smi). ")
+    if family == "mps":
+        return "MPS needs an Apple Silicon Mac with macOS 12.3 or newer. "
+    if family == "xpu":
+        return "Intel GPUs need a PyTorch XPU build (see the README). "
+    return ""
+
+
 def resolve_device(spec: str | None = None,
                    devices: list[DeviceInfo] | None = None) -> DeviceInfo:
     """Turn a device spec into a probed, usable device.
@@ -225,7 +239,10 @@ def resolve_device(spec: str | None = None,
             wanted = [d for d in devices if d.id.split(":")[0] == spec]
         if not wanted:
             available = ", ".join(d.id for d in devices)
-            raise ValueError(f"Device {spec!r} is not available. Available: {available}")
+            raise ValueError(
+                f"Device {spec!r} is not available on this computer. Available: "
+                f"{available}. {_install_hint(spec)}Use device='auto' to pick the "
+                "best available device.")
         candidates = wanted + [d for d in devices if d not in wanted]
 
     for i, dev in enumerate(candidates):

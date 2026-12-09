@@ -130,11 +130,6 @@ set_device("cuda:0")
 
    - **Image Layer**: Select your image from the dropdown menu
    
-   - **Axis Order**: Choose your data structure:
-     - `TZCYX_ImageJ` - Standard ImageJ orientation (default)
-     - `CTZYX` - Python/NumPy orientation
-     - `TZYX`, `ZCYX`, `CZYX`, `ZYX` - Other supported formats
-   
    - **Reference Channel(s)**: Specify which channel(s) to use for drift detection
      - Single channel: `0` (first channel), `1` (second channel), etc.
      - Multiple channels: `0,3,5` or `0 3 5` (comma or space-separated, sums channels)
@@ -148,12 +143,14 @@ set_device("cuda:0")
      - `Median` - Median intensity projection
      - `Min` - Minimum intensity projection
    
-   - **Axis Order**: Specify your image's axis order as a string:
+   - **Axis Order**: Specify your image's axis order as a string, one letter per dimension:
      - `CTZYX` - Channels, Time, Z, Y, X (default, 5D)
+     - `TZCYX` - ImageJ hyperstack order
      - `TZYX` - Time, Z, Y, X (4D, single channel)
      - `ZYX` - Z, Y, X (3D, single timepoint + channel)
      - `ZCYX` - Z, Channels, Y, X
      - `CYX` - Channels, Y, X (2D, single timepoint)
+     - `TYX` - 2D time-lapse (no Z: Z drift correction and ZX/ZY rotation are skipped with a message)
      - Any other combination works! Missing dimensions (C, T, Z) are automatically added as singletons
    
    - **Reference Mode**: Choose drift correction strategy:
@@ -175,9 +172,11 @@ set_device("cuda:0")
 
    - **Compute device**: *Auto* or a specific GPU/CPU (use *Refresh devices* after plugging in an eGPU)
 
-4. **Run**: Click the "Run Registration" button and monitor progress with real-time ETA
+4. **Check the status line**: before you run, it already tells you what is wrong or will be skipped for the selected layer, e.g. *"Cannot run: Invalid axis order 'TZYX' for this image: the image has 3 dimensions…"* or *"Note: Z drift correction skipped: the data has no Z axis (axis order 'TYX')…"*. Hover over it for the full text.
 
-5. **Results**: The registered image will be automatically added to the napari viewer and saved to your output directory
+5. **Run**: Click the "Run Registration" button and monitor progress with real-time ETA. Problems found while running (e.g. implausible rotation estimates) pop up as napari notifications and are printed to the console.
+
+6. **Results**: The registered image will be automatically added to the napari viewer and saved to your output directory
 
 ### Advanced Features
 
@@ -309,6 +308,37 @@ Written to the output directory (`<name>` is `registered` for the API, `<layer>_
 - **Rotation**: only enable it when the sample actually rotates; give the voxel size for anisotropic data.
 - **Temporary files**: about 1× the input size (compressed) in `<name>_tmp/`
 
+## Messages and Troubleshooting
+
+Fast4DReg checks your settings against the data **before** reading it and tells you what to change. The same checks run in the widget and the API.
+
+**Errors**: the run does not start (the widget shows an error notification; the API raises `ValueError` / `FileNotFoundError`):
+
+| Message starts with | Cause and fix |
+|---|---|
+| `Invalid axis order 'TZYX' for this image: the image has 3 dimensions…` | One letter per dimension. The message lists suitable orders for the number of dimensions. |
+| `Invalid axis order 'TZDC': unknown letter(s) D` / `…appears more than once` / `…has no X` | Use only C, T, Z, Y, X, each once; Y and X are required. |
+| `Reference channel(s) [2] do not exist…` | Valid channels are listed. With a single channel and no `C` in the axis order, the hint says you may have to add C. |
+| `Rotation correction is switched on, but no rotation plane is selected` | Tick XY, ZX or ZY (or pass `rotation_planes=`), or switch rotation off. |
+| `Voxel size must be three positive numbers in z, y, x order` | e.g. `2.0, 0.5, 0.5`. |
+| `Device 'cuda' is not available on this computer…` | Lists the available devices and how to install a GPU build of PyTorch; use `auto`. |
+| `The output folder … is not writable` / `…is a file, not a folder` | Choose another output directory. |
+| `The image is boolean (a mask)` / `Unsupported pixel type` | Register an intensity image (integer or float). |
+| `Layer '…' is an RGB image` | Split the RGB layer into channels first. |
+| `No output region is valid for every frame…` | Cropping is impossible because the drift is larger than the image; run without *Crop Output* and inspect the drift table. |
+
+**Warnings**: the run continues, but something you asked for is skipped or changed. They appear in the widget status line and as notifications, are sent to `progress_callback` as `"Warning: …"`, are raised as `Fast4DRegWarning`, and are listed in `result["notes"]`:
+
+- **Z drift correction skipped**: the data has no Z axis (e.g. axis order `TYX`) or only one plane.
+- **ZX/ZY rotation skipped**: no Z axis, or fewer z-planes than `min_axial_planes` (default 16). Rotating a thin stack in ZX/ZY pushes the data out of the volume, so it is never attempted.
+- **No voxel size given**: ZX/ZY rotation assumes cubic voxels.
+- **Single timepoint**: nothing to align; check that the time axis is not labelled Z or C.
+- **Reference channel empty or uniform in some frames**: their drift cannot be measured and is treated as 0; check `ref_channel` and the axis order.
+- **Rotation estimates rejected**: angles above `max_rotation_deg` per frame or with low confidence are set to 0. This usually means the sample does not rotate.
+- **No correction enabled** or **Normalize channels with one reference channel**: the setting has no effect.
+
+To turn warnings into errors in a script, use `warnings.simplefilter("error", napari_fast4dreg.Fast4DRegWarning)`.
+
 ## Recent Updates
 
 ### 0.3.0
@@ -331,6 +361,7 @@ New:
 - torch backend for NVIDIA/AMD/Apple/Intel GPUs with device dropdown; `list_devices()`, `set_device()`
 - Voxel size from file metadata, `voxel_size=` parameter
 - Synthetic round-trip test suite and VSC (Slurm) validation scripts in `vsc/`
+- Clear error and warning messages (see *Messages and Troubleshooting*): settings are checked before any data is read, skipped corrections (e.g. Z correction without a Z axis) are reported instead of silently ignored, and the widget shows problems in its status line before you run
 
 ### Enhanced Features (2024-2026)
 

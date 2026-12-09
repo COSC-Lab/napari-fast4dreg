@@ -27,8 +27,10 @@ import numpy as np
 
 from ._io import read_image
 from ._pipeline import run_registration
+from ._validation import Fast4DRegWarning
 
-__all__ = ["register_image", "register_image_from_file", "fast4dreg", "register"]
+__all__ = ["register_image", "register_image_from_file", "fast4dreg", "register",
+           "Fast4DRegWarning"]
 
 
 def register_image(
@@ -96,7 +98,8 @@ def register_image(
     keep_temp_files : bool, default False
         Keep ``<output_name>_tmp/`` (staged input, projections) afterwards.
     progress_callback : callable, optional
-        Called with a status message string as the run progresses.
+        Called with a status message string as the run progresses; warnings
+        arrive as messages starting with "Warning: ".
     return_drifts : bool, default True
         Include drift values and transforms in the result.
     voxel_size : (z, y, x) or "z,y,x", optional
@@ -141,8 +144,31 @@ def register_image(
           angles in degrees.
         - ``transforms`` (T, 4, 4): drift matrices (physical units, zyx);
           registered(p) = raw_t(A_t @ p).
-        - ``voxel_size``, ``confidence``, ``crop_box``, ``files``, ``notes``,
-          ``device``.
+        - ``voxel_size``, ``confidence``, ``crop_box``, ``files``, ``device``,
+          ``elapsed_s``.
+        Always:
+        - ``notes``: list of warnings issued during the run (empty if none).
+
+    Raises
+    ------
+    ValueError
+        Before any data is read, with a message saying what to change, when
+        the request cannot run: axis order that does not match the image,
+        reference channel that does not exist, rotation switched on with no
+        plane selected, unknown projection / reference mode, invalid voxel
+        size, unwritable output folder, unavailable device, or an image that
+        is not numeric. Also when ``crop_output`` finds no region that is
+        valid in every frame.
+
+    Warns
+    -----
+    Fast4DRegWarning
+        When a requested correction is skipped or changed, e.g. Z correction
+        on data without a Z axis, ZX/ZY rotation on a stack thinner than
+        ``min_axial_planes``, a single timepoint, an empty reference channel
+        in some frames, or implausible rotation estimates set to 0. The same
+        messages go to ``progress_callback`` (prefixed "Warning: ") and are
+        listed in ``result["notes"]``.
 
     Notes
     -----
@@ -184,7 +210,7 @@ def register_image(
             progress_callback(message)
 
     if not return_drifts:
-        result = {k: result[k] for k in ("registered_image", "output_path")}
+        result = {k: result[k] for k in ("registered_image", "output_path", "notes")}
     return result
 
 
@@ -206,6 +232,13 @@ def register_image_from_file(
     **kwargs
         Passed to :func:`register_image`. ``voxel_size`` and ``unit`` are
         taken from the file metadata (OME, ImageJ, OME-Zarr) unless given.
+
+    Raises
+    ------
+    FileNotFoundError
+        If ``filepath`` does not exist.
+    ValueError
+        For unsupported formats, and everything :func:`register_image` raises.
 
     Returns
     -------

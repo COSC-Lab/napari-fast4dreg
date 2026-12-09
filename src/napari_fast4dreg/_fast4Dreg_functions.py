@@ -21,8 +21,8 @@ import torch
 from . import _transforms as tf
 from ._device import get_device, probe, set_device
 from ._estimate import estimate_rotation, estimate_series, phase_correlation
-from ._pipeline import parse_ref_channels
 from ._resample import resample_volume
+from ._validation import parse_ref_channels
 
 MIN_AXIAL_PLANES = 16
 

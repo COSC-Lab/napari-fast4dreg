@@ -4,7 +4,9 @@ The synthetic round-trip suite (`src/napari_fast4dreg/_tests/test_roundtrip.py`)
 injects known translations and rotations into generated volumes, registers
 them, and checks that the drift is recovered and undone. The unit tests in
 `test_core.py` check the transform conventions against scipy, the tiled
-resampler (seam test) and device selection. These scripts run both on the
+resampler (seam test) and device selection, and `test_validation.py` checks
+the user-facing error and warning messages. These scripts run all of them
+(except the napari widget tests, which need Qt and run in CI) on the
 cluster, so nothing heavy runs on a laptop.
 
 All jobs write to `$VSC_SCRATCH_GPFS1/fast4dreg_validation/<kind>_<jobid>/`:
