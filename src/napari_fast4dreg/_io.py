@@ -97,6 +97,51 @@ def create_plain_array(store, shape, dtype, chunks, overwrite=True):
     )
 
 
+class LegacyOutput:
+    """Plain zarr array in the user's axis order (the v0.2 ``registered.zarr``
+    layout), written through TCZYX-indexed tile writes.
+
+    ``out[t, c, z0:z1, y0:y1, x0:x1] = block`` stores ``block`` (ZYX) at the
+    matching position of the user-ordered array; axes the user's order lacks
+    are dropped. Chunks are ``inner`` on Z/Y/X and 1 on T/C, shards are the
+    output tile, so every tile write is one whole shard, as for OME-Zarr.
+    """
+
+    def __init__(self, path, axis_order, shape_tczyx, dtype, *, pipeline_axes,
+                 inner, shard_zyx, attributes=None):
+        letters = str(axis_order).upper()
+        self.shape_tczyx = tuple(int(s) for s in shape_tczyx)
+        # pipeline_axes: letter -> axis of the pipeline's TCZYX array
+        self.order = [int(pipeline_axes[a]) for a in letters]
+        self.missing = [i for i in range(5) if i not in self.order]
+        shape = tuple(self.shape_tczyx[i] for i in self.order)
+        zyx = {"Z": 0, "Y": 1, "X": 2}
+        chunks = tuple(int(inner[zyx[a]]) if a in zyx else 1 for a in letters)
+        shards = tuple(int(shard_zyx[zyx[a]]) if a in zyx else 1 for a in letters)
+        if any(s % c for s, c in zip(shards, chunks)):
+            raise ValueError(f"Shard {shards} is not a multiple of the chunk {chunks}.")
+        self.arr = zarr.create_array(
+            store=str(path), shape=shape, dtype=np.dtype(dtype), chunks=chunks,
+            shards=shards, compressors=_compressor(), fill_value=0, zarr_format=3,
+            dimension_names=[a.lower() for a in letters], overwrite=True)
+        if attributes:
+            self.arr.attrs.update(attributes)
+        self.chunks = chunks
+
+    def __setitem__(self, key, value):
+        key5 = []
+        for k, n in zip(key, self.shape_tczyx):
+            if isinstance(k, slice):
+                start, stop, _ = k.indices(n)
+                key5.append(slice(start, stop))
+            else:
+                key5.append(slice(int(k), int(k) + 1))
+        shape5 = [s.stop - s.start for s in key5]
+        v = np.asarray(value).reshape(shape5).transpose(self.order + self.missing)
+        self.arr[tuple(key5[i] for i in self.order)] = v.reshape(
+            [shape5[i] for i in self.order])
+
+
 def create_ome_zarr(path, shape_tczyx, dtype, *, voxel_size, unit=None,
                     name="registered", inner=None, shard_zyx=None, attributes=None):
     """OME-Zarr 0.5 image (zarr v3, TCZYX) with a single resolution level.

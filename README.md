@@ -289,10 +289,11 @@ See `examples_api_usage.py` for more examples of programmatic usage.
 Written to the output directory (`<name>` is `registered` for the API, `<layer>_registered` in the widget):
 
 - **`<name>.zarr/`**: the registered image as OME-Zarr 0.5 (zarr v3), array `0`, axes **t, c, z, y, x** with the voxel size in the metadata
-  - sharded by output tile (default ≤ 64 MiB as float32, flat tiles for thin stacks), Blosc/zstd compressed; each tile is written once, as soon as it is resampled
+  - sharded by output tile (one whole volume, or chunk-wise tiles of ≤ 512 MiB as float32, flat for thin stacks), Blosc/zstd compressed; each tile is written once, as soon as it is resampled
   - open with `da.from_zarr("results/registered.zarr", component="0")`, napari-ome-zarr, or any OME-Zarr 0.5 reader
   - `register_image` also returns it as a dask array in your input axis order
   - the drift matrices and run parameters are stored under the `fast4dreg` attribute
+  - `output_format="legacy"` writes the 0.2 layout instead: one plain array in your input axis order (`zarr.open("results/registered.zarr")`), now in zarr v3 format
 - **`<name>_drifts.csv`**: per-frame corrections: `x-drift`, `y-drift`, `z-drift` (pixels), `rotation-xy`, `rotation-zx`, `rotation-zy` (degrees) and the confidence of each estimate
 - **`<name>_transforms.json`**: one 4×4 drift matrix per frame (physical units, zyx order; `registered(p) = raw_t(A_t @ p)`)
 - **`<name>_drift_analysis.png`**: 4-panel plot of all corrections
@@ -347,9 +348,11 @@ To turn warnings into errors in a script, use `warnings.simplefilter("error", na
 
 Breaking changes:
 - Python ≥ 3.11, zarr ≥ 3, torch replaces scipy / scikit-image / pyclesperanto
-- Output is OME-Zarr 0.5 (zarr v3) with the image at array `0` in **TCZYX** order; `registered_image` in the result is still in your input axis order
+- Output is OME-Zarr 0.5 (zarr v3) with the image at array `0` in **TCZYX** order; `registered_image` in the result is still in your input axis order. `output_format="legacy"` writes the 0.2 layout (one plain array in your axis order), in zarr v3 format, which zarr 2 cannot read
 - `correct_rotation` now defaults to `False` (API and widget)
 - Temporary files live in `<name>_tmp/` instead of `tmp_data_1.zarr` / `tmp_data_2.zarr`
+
+Unchanged: every 0.2 function, parameter (name, order) and result key still exists (`register_image`, `register_image_from_file`, `fast4dreg`, `register`, the `_fast4Dreg_functions` helpers including `translate_z_stack`); new parameters are optional keywords with defaults that keep 0.2 behaviour except where listed above.
 
 Fixes:
 - Rotation in ZX/ZY was measured on a patch no wider than the number of z-planes, producing random angles (e.g. −161°) on thin stacks and emptying timepoints. It is now measured on the whole projection in physical units, skipped for thin stacks, and implausible angles are rejected.

@@ -120,6 +120,7 @@ Keyword-only (new in 0.3):
 | `tile_shape` | (z, y, x) | from `max_tile_mb` | Output tile = output shard (resampled and written in one go); multiple of `output_chunks` |
 | `max_tile_mb` | float | None (512, auto-lowered) | Chunk-wise memory budget per block / tile: 512 MiB, lowered automatically (to ≥ 32 MiB) when the free memory cannot hold two such tasks at once; setting it selects chunk-wise; peak memory ≈ `num_workers × a few × max_tile_mb`, independent of the image size |
 | `memory_mode` | str | `"auto"` | `"auto"`: whole volumes when one volume task fits in the free memory (fastest), else chunk-wise, and chunk-wise restart after an out-of-memory error; `"whole"`: always whole volumes; `"chunked"`: always chunk-wise. Returned as `result["memory_mode"]` |
+| `output_format` | str | `"ome-zarr"` | `"ome-zarr"`: OME-Zarr 0.5 image (TCZYX, data at `<name>.zarr/0`); `"legacy"`: one plain zarr array in the input's axis order, the 0.2 layout (zarr v3) |
 | `output_name` | str | "registered" | Base name of the output files |
 | `export_data` | bool | True | Write drift CSV, transforms JSON and plot |
 

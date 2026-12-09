@@ -61,6 +61,7 @@ def register_image(
     tile_shape: Optional[Sequence[int]] = None,
     max_tile_mb: Optional[float] = None,
     memory_mode: str = "auto",
+    output_format: str = "ome-zarr",
     output_name: str = "registered",
     export_data: bool = True,
 ) -> dict[str, Any]:
@@ -156,6 +157,12 @@ def register_image(
         memory), else chunk-wise. ``"whole"``: always whole volumes (fastest;
         fails if memory runs out). ``"chunked"``: always chunk-wise (lowest
         memory). The mode used is returned as ``memory_mode``.
+    output_format : {"ome-zarr", "legacy"}, default "ome-zarr"
+        ``"ome-zarr"``: ``<output_name>.zarr`` is an OME-Zarr 0.5 image (zarr
+        v3, TCZYX, voxel size in the metadata; data at ``<name>.zarr/0``).
+        ``"legacy"``: ``<output_name>.zarr`` is one plain zarr array in the
+        input's axis order, as written by napari-fast4dreg 0.2 (now zarr v3).
+        ``registered_image`` is in the input's axis order either way.
     output_name : str, default "registered"
         Base name of the output files.
     export_data : bool, default True
@@ -188,7 +195,7 @@ def register_image(
         reference channel that does not exist, rotation switched on with no
         plane selected, unknown projection / reference mode, invalid voxel
         size, unwritable output folder, unavailable device, unknown
-        ``memory_mode``, or an image that is not numeric. Also when
+        ``memory_mode`` / ``output_format``, or an image that is not numeric. Also when
         ``crop_output`` finds no region that is valid in every frame.
 
     Warns
@@ -231,6 +238,7 @@ def register_image(
         tile_shape=tile_shape,
         max_tile_mb=max_tile_mb,
         memory_mode=memory_mode,
+        output_format=output_format,
         keep_temp_files=keep_temp_files,
         export_data=export_data,
     )

@@ -33,7 +33,11 @@ import torch
 from dask.callbacks import Callback
 
 from . import _transforms as tf
-from ._axis_utils import convert_to_ctzyx, revert_to_original_axis_order
+from ._axis_utils import (
+    convert_to_ctzyx,
+    parse_axis_order,
+    revert_to_original_axis_order,
+)
 from ._chunked import (
     INNER,
     MiB,
@@ -62,6 +66,7 @@ from ._estimate import (
     phase_correlation,
 )
 from ._io import (
+    LegacyOutput,
     _plane_tiles,
     create_ome_zarr,
     create_plain_array,
@@ -486,6 +491,7 @@ def _run_registration(
     tile_shape=None,
     max_tile_mb=None,
     memory_mode="auto",
+    output_format="ome-zarr",
     keep_temp_files=False,
     export_data=True,
     swap_channels_and_time=False,
@@ -572,6 +578,14 @@ def _run_registration(
     workers = int(num_workers or default_num_workers())
     torch.set_num_threads(max(1, available_cpus()))
     mode = _parse_memory_mode(memory_mode)
+    output_format = str(output_format).strip().lower().replace("_", "-")
+    if output_format in ("ome", "omezarr", "ome-zarr", "ngff"):
+        output_format = "ome-zarr"
+    elif output_format not in ("legacy",):
+        raise ValueError(
+            f"Unknown output_format {output_format!r}. Use 'ome-zarr' (OME-Zarr 0.5, "
+            "TCZYX, with voxel size; default) or 'legacy' (plain zarr array in the "
+            "input's axis order, the v0.2 layout).")
     if max_tile_mb is not None and not float(max_tile_mb) > 0:
         raise ValueError(f"max_tile_mb must be positive, got {max_tile_mb}.")
     vol_bytes = int(np.prod(in_shape)) * 4
@@ -885,10 +899,20 @@ def _run_registration(
 
     # ---- pass 3: resample once, one task per output tile (= shard) ------------
     out_path = output_dir / f"{output_name}.zarr"
-    out_arr = create_ome_zarr(out_path, (n_t, n_c, *out_shape), dtype, voxel_size=voxel,
-                              unit=unit if voxel_known else None, name=output_name,
-                              inner=out_inner, shard_zyx=tile,
-                              attributes={"fast4dreg": meta})
+    if output_format == "legacy":
+        # v0.2 layout: one plain array in the user's axis order. The pipeline's
+        # T axis holds the user's C axis when channels and time are swapped.
+        pipeline_axes = ({"C": 0, "T": 1} if swap_channels_and_time else {"T": 0, "C": 1})
+        pipeline_axes.update(Z=2, Y=3, X=4)
+        out_arr = LegacyOutput(out_path, parse_axis_order(axis_order)[0],
+                               (n_t, n_c, *out_shape), dtype, pipeline_axes=pipeline_axes,
+                               inner=out_inner, shard_zyx=tile,
+                               attributes={"fast4dreg": meta})
+    else:
+        out_arr = create_ome_zarr(out_path, (n_t, n_c, *out_shape), dtype,
+                                  voxel_size=voxel, unit=unit if voxel_known else None,
+                                  name=output_name, inner=out_inner, shard_zyx=tile,
+                                  attributes={"fast4dreg": meta})
 
     def resample_task(t, c, o0, o1):
         M = tf.to_voxel(transforms[t], voxel, out_offset=lo)
@@ -949,12 +973,16 @@ def _run_registration(
         shutil.rmtree(tmp, ignore_errors=True)
     progress.next()
 
-    reg = da.from_zarr(out_arr, chunks=(1, 1, *[min(t_, s_) for t_, s_ in
-                                                zip(tile, out_shape)]))   # TCZYX
-    reg = da.swapaxes(reg, 0, 1)                              # CTZYX
-    if swap_channels_and_time:
-        reg = da.swapaxes(reg, 0, 1)
-    reg = revert_to_original_axis_order(reg, axis_order)
+    if output_format == "legacy":                             # already user order
+        reg = da.from_zarr(out_arr.arr, chunks=tuple(
+            min(sh, n) for sh, n in zip(out_arr.arr.shards, out_arr.arr.shape)))
+    else:
+        reg = da.from_zarr(out_arr, chunks=(1, 1, *[min(t_, s_) for t_, s_ in
+                                                    zip(tile, out_shape)]))   # TCZYX
+        reg = da.swapaxes(reg, 0, 1)                          # CTZYX
+        if swap_channels_and_time:
+            reg = da.swapaxes(reg, 0, 1)
+        reg = revert_to_original_axis_order(reg, axis_order)
 
     elapsed = time.time() - t_start
     final = (progress.n * 100, progress.n * 100, "")

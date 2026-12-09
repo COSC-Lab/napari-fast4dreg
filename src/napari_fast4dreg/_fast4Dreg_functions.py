@@ -238,6 +238,48 @@ def apply_gamma_drift(_data, gamma_zy):
     return _apply_rotation(_data, gamma_zy, "zy")
 
 
+_ROTATION_TYPES = {"alpha": "xy", "beta": "zx", "gamma": "zy"}
+
+
+def translate_z_stack(_image, _shift, transform_type="z"):
+    """v0.2 helper: apply one correction to a whole z-stack.
+
+    ``_image`` is one (Z, Y, X) stack or a (C, Z, Y, X) stack of channels;
+    ``transform_type`` and ``_shift`` (pixels / degrees, as returned by the
+    ``get_*`` functions) are:
+
+    * ``'z'``: ``[shift_z, shift_x]`` (ZX-projection correction)
+    * ``'xy'``: ``[shift_y, shift_x]``
+    * ``'alpha'`` / ``'beta'`` / ``'gamma'``: angle in the XY / ZX / ZY plane,
+      about the volume centre.
+
+    As in v0.2, a NumPy (Z, Y, X) input returns a NumPy array and anything
+    else a dask array. Linear interpolation, zeros outside.
+    """
+    if transform_type in ("z", "xy"):
+        s = np.ravel(np.asarray(_shift, float))
+        a, b = (float(s[0]), float(s[1]) if s.size > 1 else 0.0)
+        shift = (a, 0.0, b) if transform_type == "z" else (0.0, a, b)
+        mat = tf.translation(tuple(-v for v in shift))
+    elif transform_type in _ROTATION_TYPES:
+        angle = float(np.ravel(np.asarray(_shift, float))[0])
+        center = tf.volume_center(tuple(_image.shape[-3:]), (1.0, 1.0, 1.0))
+        mat = tf.about_center(tf.plane_rotation(-angle, _ROTATION_TYPES[transform_type]),
+                              center)
+    else:
+        raise ValueError(f"Unknown transform_type: {transform_type}. "
+                         "Supported: 'z', 'xy', 'alpha', 'beta', 'gamma'")
+    single = getattr(_image, "ndim", np.ndim(_image)) == 3
+    stack = da.asarray(_image)
+    stack = stack[None] if single else stack                     # (C, Z, Y, X)
+    out = _lazy_apply(stack[:, None], [mat])[:, 0]               # CTZYX with T = 1
+    if single:
+        out = out[0]
+        if isinstance(_image, np.ndarray):
+            return np.asarray(out.compute())
+    return out
+
+
 # ---------------------------------------------------------------------------
 # Temporary storage
 # ---------------------------------------------------------------------------
