@@ -80,17 +80,74 @@ def generate(name, out):
     return path
 
 
+def _rss():
+    """(current RSS, peak RSS) of this process in bytes, from /proc."""
+    vals = {}
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith(("VmRSS:", "VmHWM:")):
+                vals[line[:5]] = int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return vals.get("VmRSS", 0), vals.get("VmHWM", 0)
+
+
+class _Profile:
+    """Per-stage memory log: peak RSS reached in each stage and the largest
+    dask task result (with its key), printed to stderr as stages advance."""
+
+    def __init__(self):
+        from dask.callbacks import Callback
+
+        self.stage, self.t0, self.stages = "start", time.time(), []
+        self.big, self.key = 0, None
+        prof = self
+
+        class _CB(Callback):
+            def _posttask(self, key, result, dsk, state, worker_id):
+                n = getattr(result, "nbytes", 0)
+                if isinstance(n, int) and n > prof.big:
+                    prof.big, prof.key = n, str(key)[:120]
+
+        self.cb = _CB()
+
+    def message(self, msg):
+        self.close()
+        self.stage, self.big, self.key = str(msg)[:100], 0, None
+
+    def close(self):
+        rss, hwm = _rss()
+        row = {"stage": self.stage, "t_s": round(time.time() - self.t0, 1),
+               "rss_gib": round(rss / 2**30, 3), "peak_gib": round(hwm / 2**30, 3),
+               "largest_task_mib": round(self.big / 2**20, 1), "largest_task": self.key}
+        self.stages.append(row)
+        sys.stderr.write(f"[mem] {json.dumps(row)}\n")
+        sys.stderr.flush()
+
+
 def run(name, out, max_tile_mb):
     from napari_fast4dreg import register_image_from_file
 
     case = CASES[name]
+    prof = _Profile()
     t0 = time.time()
-    res = register_image_from_file(
+    with prof.cb:
+        res = _register(register_image_from_file, name, out, max_tile_mb, prof)
+    prof.close()
+    return _report(name, case, res, t0, prof)
+
+
+def _register(register_image_from_file, name, out, max_tile_mb, prof):
+    return register_image_from_file(
         str(Path(out) / f"{name}_input.zarr"), axis_order="TZYX",
         output_dir=str(Path(out) / f"{name}_out"), correct_xy=True,
         correct_z=name == "deep", correct_rotation=name == "deep",
         rotation_planes=("zy",), max_tile_mb=max_tile_mb, export_data=True,
+        progress_callback=prof.message,
         device=os.environ.get("FAST4DREG_TEST_DEVICE", "auto"))
+
+
+def _report(name, case, res, t0, prof):
     elapsed = time.time() - t0
     true = _matrices(case)
     shape = np.asarray(case["shape"][1:], float)
@@ -106,15 +163,21 @@ def run(name, out, max_tile_mb):
         "rotation_zy": np.asarray(res["rotation_zy"]).tolist(),
         "true_shifts": case["shifts"], "true_gamma": case["gamma"], "notes": res["notes"],
         "peak_rss_bytes": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * 1024,
+        "stages": prof.stages,
     }
 
 
 def _child(args):
-    """Run one step in a child process and return its JSON result."""
-    proc = subprocess.run([sys.executable, __file__, *args], capture_output=True, text=True)
-    sys.stderr.write(proc.stderr[-4000:])
+    """Run one step in a child process and return its JSON result.
+
+    The child's stderr (including the per-stage [mem] lines) streams straight
+    into the job log, so the last stage is visible even after an OOM kill.
+    """
+    proc = subprocess.run([sys.executable, __file__, *args], stdout=subprocess.PIPE,
+                          text=True)
     if proc.returncode:
-        raise RuntimeError(f"{args} failed:\n{proc.stdout[-4000:]}\n{proc.stderr[-4000:]}")
+        raise RuntimeError(f"{args} failed (exit status {proc.returncode}):\n"
+                           f"{proc.stdout[-4000:]}")
     line = [ln for ln in proc.stdout.splitlines() if ln.startswith("{")]
     return json.loads(line[-1]) if line else {}
 
@@ -146,8 +209,14 @@ def main():
     for c in a.cases:
         _child(["generate", "--out", a.out, "--cases", c])
         # The registration child reports its own peak RSS (ru_maxrss of self).
-        result = _child(["run", "--out", a.out, "--cases", c,
-                         "--max-tile-mb", str(a.max_tile_mb)])
+        try:
+            result = _child(["run", "--out", a.out, "--cases", c,
+                             "--max-tile-mb", str(a.max_tile_mb)])
+        except RuntimeError as exc:
+            print(f"{c}: FAILED\n{exc}")
+            summary.append({"case": c, "error": str(exc)[-2000:]})
+            ok = False
+            continue
         peak = result["peak_rss_bytes"]
         vol_f32 = int(np.prod(CASES[c]["shape"][1:])) * 4
         result.update(peak_rss_bytes=peak, float32_volume_bytes=vol_f32, mem_limit_bytes=limit,
