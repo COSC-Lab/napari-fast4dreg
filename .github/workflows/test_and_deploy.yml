@@ -24,7 +24,7 @@ jobs:
     strategy:
       matrix:
         platform: [ubuntu-latest, macos-latest, windows-latest]
-        python-version: ['3.8', '3.9', '3.10', '3.12', '3.13']
+        python-version: ['3.11', '3.12', '3.13']
 
     steps:
       - uses: actions/checkout@v4
@@ -60,6 +60,8 @@ jobs:
           run: python -m tox
         env:
           PLATFORM: ${{ matrix.platform }}
+          # CPU-only torch wheels on Linux/Windows (macOS wheels are CPU/MPS already)
+          PIP_EXTRA_INDEX_URL: ${{ runner.os != 'macOS' && 'https://download.pytorch.org/whl/cpu' || '' }}
 
       - name: Coverage
         uses: codecov/codecov-action@v3

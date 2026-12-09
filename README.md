@@ -7,7 +7,7 @@
 [![codecov](https://codecov.io/gh/Macl-I/napari-fast4dreg/branch/main/graph/badge.svg)](https://codecov.io/gh/Macl-I/napari-fast4dreg)
 [![napari hub](https://img.shields.io/endpoint?url=https://api.napari-hub.org/shields/napari-fast4dreg)](https://napari-hub.org/plugins/napari-fast4dreg)
 
-Dask-empowered multi-dimensional registration for volumetric measurements with enhanced features and real-time progress tracking.
+Drift and rotation correction for 4D (and 2D+t) microscopy, built on torch, dask and zarr: GPU-accelerated on NVIDIA, AMD and Apple Silicon, out-of-memory by design.
 
 This is a Python port of the original Fast4DReg Fiji Plugin, with added rotation correction, support for out-of-memory processing, and advanced registration options.
 
@@ -23,19 +23,18 @@ This is a Python port of the original Fast4DReg Fiji Plugin, with added rotation
 
 ## ✨ Features
 
-- **Multi-dimensional registration**: XY, Z, and 3D rotation correction
-- **Out-of-memory processing**: Handle large datasets that don't fit in RAM using Zarr-based storage
-- **Efficient multi-channel handling**: Zarr storage with optimized chunking (1×1×Z×Y×X) for fast per-channel access
+- **Multi-dimensional registration**: XY and Z translation (sub-pixel) and rotation in the XY, ZX and ZY planes
+- **Estimate once, resample once**: all corrections are combined into one rigid transform per timepoint and applied in a single interpolation pass (no repeated blurring, far less disk I/O)
+- **Seam-free tiled resampling**: each output tile reads exactly the input region it needs, so large volumes are processed in bounded memory without chunk-border artefacts
+- **Physical units**: voxel sizes are read from OME-TIFF, ImageJ TIFF and OME-Zarr metadata (or given explicitly), so rotations are correct for anisotropic data
+- **Safe rotation**: ZX/ZY rotation is skipped for thin stacks, and implausible or low-confidence angles are rejected with a warning
+- **GPU acceleration (torch)**: NVIDIA (CUDA) or AMD (ROCm) GPUs, then Apple Silicon (MPS) or Intel Arc (XPU), then CPU; pick a specific GPU from the widget's dropdown
+- **OME-Zarr output**: zarr v3 / OME-Zarr 0.5 with sharding (few files, HPC friendly) and the transforms stored in the metadata
 - **Flexible projection methods**: Average, Max, Median, or Min projection
 - **Reference modes**: Relative (frame-to-frame) or First Frame correction
 - **Multi-channel support**: Use multiple reference channels with optional normalization
-- **Real-time progress tracking**: Detailed progress updates with ETA and completion time
-- **Thread-based execution**: Non-blocking UI during processing
-- **Flexible axis ordering**: Support for ImageJ and Python axis conventions
-- **Auto-detection**: Automatic single-channel mode detection
-- **GPU acceleration (optional)**: Automatic OpenCL GPU detection with NVIDIA preference and CPU fallback
-- **2D+t support**: Process time-lapse images with various dimensionalities
-- **Compressed storage**: Built-in Blosc compression reduces temporary storage by 2-3×
+- **Progress tracking**: real-time progress and ETA, non-blocking napari UI
+- **Flexible axis ordering**: any combination of C, T, Z, Y, X (ImageJ TZCYX, CTZYX, TZYX, ZYX, ...)
 
 ## Example Results
 
@@ -68,13 +67,13 @@ For the best experience and easier dependency management, we recommend using [An
 
 2. **Create a new environment**:
    ```bash
-   conda create -n napari-env python=3.10
+   conda create -n napari-env python=3.12
    conda activate napari-env
    ```
    
    Or with mamba (faster):
    ```bash
-   mamba create -n napari-env python=3.10
+   mamba create -n napari-env python=3.12
    mamba activate napari-env
    ```
 
@@ -96,24 +95,27 @@ cd napari-fast4dreg
 pip install -e .
 ```
 
-### Optional GPU Acceleration (pyclesperanto)
+### GPU acceleration (torch)
 
-Fast4DReg can use [pyclesperanto](https://github.com/clEsperanto/pyclesperanto_prototype) to accelerate all transformations (translations and rotations) on OpenCL GPUs. This is **automatic** when available.
+napari-fast4dreg requires Python ≥ 3.11 and uses [PyTorch](https://pytorch.org) for estimation and resampling. **Which GPU is used depends on the torch build you install**; `pip install napari-fast4dreg` pulls the default wheel for your platform:
 
-```bash
-pip install pyclesperanto-prototype
-```
+| Hardware | How to install torch | Device |
+|---|---|---|
+| NVIDIA GPU | `pip install torch --index-url https://download.pytorch.org/whl/cu128` (or the CUDA version matching your driver) | `cuda:N` |
+| AMD GPU (Linux) | `pip install torch --index-url https://download.pytorch.org/whl/rocm6.3` (see pytorch.org for the current ROCm version) | `cuda:N` |
+| Apple Silicon | default wheel (`pip install torch`) | `mps` |
+| Intel Arc | `pip install torch --index-url https://download.pytorch.org/whl/xpu` | `xpu:N` |
+| no GPU | default wheel | `cpu` |
 
-Behavior summary:
-- **Auto-detects** OpenCL devices on import
-- **Prefers NVIDIA** GPUs over Intel GPUs when multiple are available
-- **Gracefully falls back to CPU** if GPU is not available or runs out of VRAM
+Install torch first, then `pip install napari-fast4dreg`.
 
-Check the current backend in Python:
+Device selection (`device="auto"`): NVIDIA/AMD first (the GPU with the most free memory), then Apple MPS / Intel XPU, then CPU. Each device runs a quick self-test; operations a device lacks fall back to CPU (estimation) or to a portable kernel (resampling). Override with `device="cuda:1"` (API), the **Compute device** dropdown (widget), or the `FAST4DREG_DEVICE` environment variable.
 
 ```python
-from napari_fast4dreg import get_gpu_info
-print(get_gpu_info())  # e.g., "GPU (NVIDIA RTX 1000)" or "CPU (scipy)"
+from napari_fast4dreg import list_devices, set_device
+for d in list_devices():
+    print(d.label)          # e.g. "cuda:0 - NVIDIA RTX 5000 Ada (32 GB)", ..., "cpu - 16 threads"
+set_device("cuda:0")
 ```
 
 ## Usage 
@@ -158,6 +160,8 @@ print(get_gpu_info())  # e.g., "GPU (NVIDIA RTX 1000)" or "CPU (scipy)"
      - `Relative` - Frame-to-frame comparison (cumulative drift, default)
      - `First Frame` - Compare all frames to the first frame (absolute drift)
    
+   - **Voxel size (z, y, x)**: Physical voxel size, prefilled from the layer scale. Set it for anisotropic data before using ZX/ZY rotation.
+
    - **Output Directory**: Specify where to save results and temporary files
    
    - **Multichannel Registration Mode**: Enable for channel-specific registration
@@ -165,9 +169,11 @@ print(get_gpu_info())  # e.g., "GPU (NVIDIA RTX 1000)" or "CPU (scipy)"
    - **Corrections**: Select which corrections to apply:
      - ☑ **XY Drift Correction** - Lateral drift
      - ☑ **Z Drift Correction** - Axial drift  
-     - ☑ **Rotation Correction** - 3D rotation in XY, ZX, and ZY planes
+     - ☐ **Rotation Correction** - off by default; tick the planes (XY, ZX, ZY) to correct. ZX/ZY are skipped for stacks with fewer z-planes than *Min z-planes* (default 16), and angles above *Max rotation per step* are rejected
      - ☑ **Crop Output** - Remove invalid regions after correction
      - ☑ **Export CSV & Plots** - Save drift data and generate visualizations
+
+   - **Compute device**: *Auto* or a specific GPU/CPU (use *Refresh devices* after plugging in an eGPU)
 
 4. **Run**: Click the "Run Registration" button and monitor progress with real-time ETA
 
@@ -185,8 +191,8 @@ Use multiple channels for more robust drift detection:
 #### Progress Tracking
 
 The plugin provides detailed progress updates:
-- **Fine-grained steps**: See exactly what operation is running (up to 23 steps when running all corrections)
-- **Real-time ETA**: Estimated time remaining based on average step duration
+- **Live progress**: per-pass progress (reading, estimation, resampling)
+- **Real-time ETA**: Estimated time remaining
 - **Completion report**: Total processing time displayed when finished
 - **Non-blocking UI**: Continue using napari while processing runs in the background
 
@@ -218,9 +224,10 @@ image = np.load("my_timelapse.npy")  # Shape: (C, T, Z, Y, X)
 result = register_image(
     image,
     ref_channel=0,
+    voxel_size=(2.0, 0.3, 0.3),   # z, y, x (e.g. micrometer)
     correct_xy=True,
     correct_z=True,
-    correct_rotation=True,
+    correct_rotation=True,        # off by default
     output_dir="./results"
 )
 
@@ -266,9 +273,12 @@ result = register_image(
     normalize_channels=True,
     projection_type='max',
     reference_mode='first_frame',
-    correct_rotation=False,  # Skip rotation for speed
-    keep_temp_files=True,  # Keep temporary files
-    return_drifts=True  # Include drift data in result
+    correct_rotation=True,
+    rotation_planes=("xy",),  # only in-plane rotation
+    max_rotation_deg=5.0,     # reject larger per-step angles
+    device="cuda:1",          # or "auto", "mps", "cpu"
+    keep_temp_files=True,     # Keep temporary files
+    return_drifts=True        # Include drift data in result
 )
 ```
 
@@ -277,39 +287,50 @@ See `examples_api_usage.py` for more examples of programmatic usage.
 
 ## Output Files
 
-The plugin generates the following outputs (when corresponding options are selected):
+Written to the output directory (`<name>` is `registered` for the API, `<layer>_registered` in the widget):
 
-- **`registered.zarr/`**: The final registered image stack in Zarr format
-  - Uses efficient (1, 1, Z, Y, X) chunking for fast channel/timepoint access
-  - Includes built-in Blosc compression (typically 2-3× smaller than raw data)
-  - Can be opened directly in napari by dragging the .zarr folder
-  - Compatible with dask, zarr, and other array processing libraries
-- **`tmp_data_1.zarr/` and `tmp_data_2.zarr/`**: Temporary Zarr stores with compressed data
-  - Uses efficient (1, 1, Z, Y, X) chunking for fast channel/timepoint access
-  - Includes built-in Blosc compression (typically 2-3× smaller than raw data)
-  - Can be opened directly in napari by dragging the .zarr folder
-  - Safe to delete after registration completes
-- **`drifts.csv`**: Complete drift table with columns:
-  - `x-drift`, `y-drift` - Lateral drift in pixels
-  - `z-drift` - Axial drift in pixels
-  - `rotation-xy`, `rotation-zx`, `rotation-zy` - Rotation angles in degrees
-- **`drift_analysis.png`**: Combined visualization of all drift components (4-panel figure)
-- **Legacy plots** (if generated):
-  - `XY-Drift.svg` - Lateral drift visualization
-  - `Z-Drift.svg` - Axial drift visualization
-  - `Rotation-Drift.svg` - 3D rotation visualization
-
-All plots are saved as high-quality vector graphics (SVG) or PNG, suitable for publications and presentations.
+- **`<name>.zarr/`**: the registered image as OME-Zarr 0.5 (zarr v3), array `0`, axes **t, c, z, y, x** with the voxel size in the metadata
+  - one shard per (t, c) volume, Blosc/zstd compressed
+  - open with `da.from_zarr("results/registered.zarr", component="0")`, napari-ome-zarr, or any OME-Zarr 0.5 reader
+  - `register_image` also returns it as a dask array in your input axis order
+  - the drift matrices and run parameters are stored under the `fast4dreg` attribute
+- **`<name>_drifts.csv`**: per-frame corrections: `x-drift`, `y-drift`, `z-drift` (pixels), `rotation-xy`, `rotation-zx`, `rotation-zy` (degrees) and the confidence of each estimate
+- **`<name>_transforms.json`**: one 4×4 drift matrix per frame (physical units, zyx order; `registered(p) = raw_t(A_t @ p)`)
+- **`<name>_drift_analysis.png`**: 4-panel plot of all corrections
+- **`<name>_tmp/`**: staged input and projections while running; removed at the end unless `keep_temp_files=True`
 
 ## Performance Tips
-- **Speed**: The design of this pipeline relies on many read and writes to disk. For optimal performance try writing to a SSD or NVMe SSD.
 
+- **Disk**: the input is staged once and the output written once; use a fast local or parallel filesystem (SSD/NVMe, or GPFS scratch on HPC) for the output directory.
+- **Memory**: each worker holds about one (z, y, x) volume; workers are limited automatically from the available (or Slurm-allocated) memory. Use `num_workers=` to override.
 - **Multi-channel reference**: Enable normalization when channels have vastly different intensities
 - **Projection method**: Try Max projection for sparse/bright features, Median for noisy data
 - **Reference mode**: Use "First Frame" if drift is periodic or intermittent
-- **Temporary files**: Ensure sufficient disk space in your output directory (approximately 2-3× your image size)
+- **Rotation**: only enable it when the sample actually rotates; give the voxel size for anisotropic data.
+- **Temporary files**: about 1× the input size (compressed) in `<name>_tmp/`
 
 ## Recent Updates
+
+### 0.3.0
+
+Breaking changes:
+- Python ≥ 3.11, zarr ≥ 3, torch replaces scipy / scikit-image / pyclesperanto
+- Output is OME-Zarr 0.5 (zarr v3) with the image at array `0` in **TCZYX** order; `registered_image` in the result is still in your input axis order
+- `correct_rotation` now defaults to `False` (API and widget)
+- Temporary files live in `<name>_tmp/` instead of `tmp_data_1.zarr` / `tmp_data_2.zarr`
+
+Fixes:
+- Rotation in ZX/ZY was measured on a patch no wider than the number of z-planes, producing random angles (e.g. −161°) on thin stacks and emptying timepoints. It is now measured on the whole projection in physical units, skipped for thin stacks, and implausible angles are rejected.
+- ZY rotation was applied in the wrong direction (CPU path); XY/Z drift and XY rotation were applied in the wrong direction on the pyclesperanto GPU path.
+- Crop swapped the X and Y limits (wrong for non-square images).
+- The returned `registered_image` pointed at deleted temporary files.
+- Drift plots were written to the current working directory; X/Y plot labels were swapped.
+
+New:
+- One transform per timepoint, single resampling pass, seam-free tiling, sub-pixel translation
+- torch backend for NVIDIA/AMD/Apple/Intel GPUs with device dropdown; `list_devices()`, `set_device()`
+- Voxel size from file metadata, `voxel_size=` parameter
+- Synthetic round-trip test suite and VSC (Slurm) validation scripts in `vsc/`
 
 ### Enhanced Features (2024-2026)
 
@@ -335,7 +356,7 @@ All plots are saved as high-quality vector graphics (SVG) or PNG, suitable for p
 
 - [x] ~~Implement Zarr storage as alternative to NPY stacks~~ ✅ (Completed 2026)
 - [ ] ~~Test alternative affine transform functions (SimpleITK, OpenCV)~~ (Postponed: bottleneck is read-write speed, not transform functions)
-- [ ] ~~Add CUDA support for GPU acceleration (NVIDIA GPUs)~~ (Postponed: bottleneck is read-write speed)
+- [x] ~~Add CUDA support for GPU acceleration~~ ✅ (torch backend, 0.3.0)
 - [ ] Add drift prediction/interpolation for missing frames
 
 ## Contributing

@@ -95,31 +95,55 @@ xy_drift = result['xy_drift']
 | `output_dir` | str/Path | "./fast4dreg_output" | Output directory |
 | `correct_xy` | bool | True | Apply XY drift correction |
 | `correct_z` | bool | True | Apply Z drift correction |
-| `correct_rotation` | bool | True | Apply 3D rotation correction (sequential: XY→ZX→ZY) |
+| `correct_rotation` | bool | False | Correct rotation (estimated sequentially: XY→ZX→ZY) |
 | `crop_output` | bool | False | Crop invalid regions |
 | `projection_type` | str | 'average' | 'average', 'max', 'median', 'min' |
 | `reference_mode` | str | 'relative' | 'relative' or 'first_frame' |
 | `normalize_channels` | bool | False | Normalize multi-channel reference |
 | `progress_callback` | callable | None | Function for progress updates |
 | `return_drifts` | bool | True | Include drift data in result |
-| `keep_temp_files` | bool | False | Keep temporary Zarr stores |
+| `keep_temp_files` | bool | False | Keep `<output_name>_tmp/` |
+
+Keyword-only (new in 0.3):
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `voxel_size` | (z, y, x) or "z,y,x" | None (isotropic 1) | Physical voxel size; needed for correct ZX/ZY rotation of anisotropic data. `register_image_from_file` reads it from OME/ImageJ TIFF and OME-Zarr metadata |
+| `unit` | str | None | Unit of `voxel_size` for the OME-Zarr metadata, e.g. "micrometer" |
+| `device` | str | "auto" | "auto", "cuda:N", "mps", "xpu:N", "cpu" (also `$FAST4DREG_DEVICE`) |
+| `num_workers` | int | Slurm CPUs / all cores | Parallel dask workers (capped by available memory) |
+| `rotation_planes` | tuple | ("xy", "zx", "zy") | Planes corrected when `correct_rotation=True` |
+| `max_rotation_deg` | float | 10 | Reject (set to 0, warn) larger per-step angles |
+| `min_axial_planes` | int | 16 | Skip ZX/ZY rotation for stacks with fewer z-planes |
+| `min_rotation_confidence` | float | 6 | Reject rotation estimates with a weaker correlation peak (z-score) |
+| `output_chunks` | (z, y, x) | (≤32, ≤256, ≤256) | Chunk shape inside the output shards |
+| `output_name` | str | "registered" | Base name of the output files |
+| `export_data` | bool | True | Write drift CSV, transforms JSON and plot |
 
 ## Return Value
 
 Dictionary containing:
 ```python
 {
-    'registered_image': dask.array.Array,  # Registered image (dask array, lazy-loaded)
-                                          # For register_image: same axis order as input
-                                          # For register_image_from_file: always CTZYX
-    'xy_drift': np.ndarray,          # XY drift values (T, 2)
-    'z_drift': np.ndarray,           # Z drift values (T, 2)
-    'rotation_xy': np.ndarray,       # XY rotation angles
-    'rotation_zx': np.ndarray,       # ZX rotation angles
-    'rotation_zy': np.ndarray,       # ZY rotation angles
-    'output_path': Path              # Path to saved Zarr
+    'registered_image': dask.array.Array,  # lazy, same axis order as the input
+    'output_path': Path,             # OME-Zarr group (image at array "0", TCZYX)
+    # with return_drifts=True:
+    'xy_drift': np.ndarray,          # (T, 2) [y, x] correction in pixels
+    'z_drift': np.ndarray,           # (T, 2) [z, 0] correction in pixels
+    'rotation_xy': np.ndarray,       # (T,) correction angles, degrees
+    'rotation_zx': np.ndarray,       # (T,)
+    'rotation_zy': np.ndarray,       # (T,)
+    'transforms': np.ndarray,        # (T, 4, 4) drift matrices, physical units, zyx
+    'voxel_size': tuple,             # (z, y, x) used
+    'confidence': dict,              # per-frame confidence of each estimate
+    'crop_box': (lo, hi),            # output region in input voxels (zyx)
+    'files': dict,                   # csv / transforms / plot paths
+    'notes': list,                   # warnings raised during the run
+    'device': str,                   # device used
 }
 ```
+
+Sign convention: the drift values are **corrections** (the negative of the measured drift), as in 0.2. The `transforms` are drift matrices: `registered(p) = raw_t(A_t @ p)`.
 
 ### Working with the Registered Image
 
@@ -389,30 +413,23 @@ output = result['registered_image']  # CZYX: (C, Z, Y, X)
 
 ## Output Files
 
-When registration completes, you'll find:
-- `registered.zarr/` - Final registered image (Zarr format, dask-accessible)
-   - Format matches your input's axis_order
-   - For TZCYX input: output is TZCYX
-   - For CZYX input: output is CZYX
-   - etc.
-- `tmp_data_*.zarr/` - Temporary stores (deleted unless `keep_temp_files=True`)
+When registration completes, the output directory contains (`<name>` = `output_name`, default `registered`):
+- `<name>.zarr/`: OME-Zarr 0.5 (zarr v3), image at array `0`, axes **t, c, z, y, x**, voxel size in the metadata, transforms under the `fast4dreg` attribute
+- `<name>_drifts.csv`, `<name>_transforms.json`, `<name>_drift_analysis.png` (with `export_data=True`)
+- `<name>_tmp/`: temporary stores (deleted unless `keep_temp_files=True`)
 
 Load and work with the output:
 ```python
-# From the result dictionary
+# From the result dictionary: same axis order as your input
 result = register_image_from_file("data.tif", axis_order="TZCYX")
 registered = result['registered_image']  # dask.array in TZCYX format
 
-# Or load manually from disk
+# Or load from disk (always TCZYX on disk)
 import dask.array as da
-registered = da.from_zarr("./results/registered.zarr")  # Format matches input
+registered = da.from_zarr("./results/registered.zarr", component="0")
 
-# Convert to numpy for analysis
-registered_np = registered.compute()
-
-# Or process chunks without loading all into RAM
-mean = registered.mean().compute()
-max_val = registered.max().compute()
+# Process without loading everything into RAM
+mip = registered.max(axis=2).compute()
 
 # View in napari (napari accepts dask arrays directly)
 import napari
@@ -426,82 +443,33 @@ viewer = napari.view_image(registered)
 3. **Accuracy**: Use max projection for sparse bright features
 4. **Multi-channel**: Enable normalization if intensities differ greatly
 5. **Storage**: Clean up temp files with `keep_temp_files=False` (default)
-6. **Rotation**: Rotations are estimated and applied sequentially (XY plane first, then ZX, then ZY) on the already-corrected data for improved accuracy
-7. **GPU Acceleration**: Automatic GPU detection and acceleration. Prefers NVIDIA over Intel GPUs
+6. **Rotation**: Rotations are estimated sequentially (XY, then ZX, then ZY on data with the earlier angles undone), combined with the translation and applied in one resampling pass
+7. **GPU Acceleration**: torch; NVIDIA/AMD first, then Apple MPS / Intel XPU, then CPU
+8. **Thin stacks**: ZX/ZY rotation needs depth; it is skipped below `min_axial_planes` z-planes
 
-## GPU Acceleration (Optional)
+## GPU Acceleration
 
-Fast4DReg **automatically detects and enables GPU acceleration** when available using [pyclesperanto](https://github.com/clEsperanto/pyclesperanto) for all transformation operations (translations and rotations).
-
-### Installation
-
-```bash
-# Install pyclesperanto for GPU support
-pip install pyclesperanto
-```
-
-### Automatic Detection
-
-When you import napari-fast4dreg, it will:
-1. **Automatically detect** available GPUs
-2. **Prefer NVIDIA** GPUs over Intel GPUs
-3. **Enable GPU acceleration** if a suitable GPU is found
-4. **Display GPU info** in the napari widget
-5. **Fall back to CPU** if GPU memory is insufficient for a transform
+Estimation (FFT phase correlation) and resampling run in [PyTorch](https://pytorch.org). The GPU backend comes from the torch wheel you install (see the README install table): CUDA (NVIDIA), ROCm (AMD, Linux), MPS (Apple Silicon), XPU (Intel Arc).
 
 ```python
-from napari_fast4dreg import register_image, get_gpu_info
+from napari_fast4dreg import list_devices, set_device, get_device, register_image
 
-# Check which backend is being used
-print(get_gpu_info())  # e.g., "GPU (NVIDIA GeForce RTX 3080)" or "CPU (scipy)"
+for d in list_devices():           # auto-selection order, CPU last
+    print(d.id, "|", d.label)
 
-# Run registration - GPU will be used automatically if available
-result = register_image(
-    image,
-    ref_channel=0,
-    output_dir="./results"
-)
+set_device("cuda:1")               # default for later calls
+result = register_image(image, device="auto")   # or per call
+print(result["device"])
 ```
 
-### Manual Control (Optional)
+Auto priority:
+1. **NVIDIA / AMD** (`cuda:N`; with several GPUs, the one with most free memory)
+2. **Apple MPS / Intel XPU**
+3. **CPU**
 
-You can manually enable/disable GPU acceleration:
+Every device runs a quick self-test before use. If FFTs fail on a device, estimation runs on the CPU; if 3D `grid_sample` is missing (historically on MPS), resampling uses a portable gather-based kernel; if the device fails entirely, the next one is used with a warning. `FAST4DREG_DEVICE=cpu` (environment variable) overrides "auto", e.g. on shared machines. `FAST4DREG_GPU_CONCURRENCY` (default 2) limits concurrent GPU tasks.
 
-```python
-from napari_fast4dreg import set_gpu_acceleration, get_gpu_info
-
-# Manually enable GPU (if available)
-success = set_gpu_acceleration(True)
-print(f"GPU enabled: {success}")
-print(f"Backend: {get_gpu_info()}")
-
-# Disable GPU acceleration (use CPU)
-set_gpu_acceleration(False)
-print(f"Backend: {get_gpu_info()}")  # "CPU (scipy)"
-```
-
-### GPU Priority
-
-When multiple GPUs are available, Fast4DReg selects in this order:
-1. **NVIDIA** (GeForce, RTX, GTX, Quadro, Tesla)
-2. **Intel** (Iris, HD Graphics)
-3. **Other** OpenCL-compatible devices
-
-**Performance**: GPU acceleration can provide 5-10x speedup for transformation steps, especially beneficial for:
-- Large images (>1GB)
-- High timepoint counts (>50 frames)
-- 3D rotation corrections
-
-**Requirements**: 
-- OpenCL-compatible GPU (NVIDIA, AMD, or Intel)
-- pyclesperanto installed
-- Sufficient GPU memory for image data
-
-**Notes**:
-- If OpenCL only reports a CPU device, install the NVIDIA OpenCL ICD for your driver.
-- If a transform runs out of VRAM, Fast4DReg switches to CPU automatically and continues.
-
-**Note**: The napari widget displays the current processing backend (GPU device name or CPU) in the "Processing Backend" field.
+`set_gpu_acceleration(True/False)` and `get_gpu_info()` still work: they map to `set_device("auto"/"cpu")` and the active device label.
 
 ## Need Help?
 

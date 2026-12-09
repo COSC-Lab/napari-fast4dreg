@@ -136,12 +136,14 @@ def example_5_rotation_correction():
 
     example_dir = Path(__file__).parent / "example_files"
 
-    print("\nFast4DReg applies 3D rotation correction sequentially:")
-    print("  1. Alpha (XY plane) - detected and applied first")
-    print("  2. Beta (ZX plane) - detected on alpha-corrected data")
-    print("  3. Gamma (ZY plane) - detected on alpha+beta-corrected data")
-    print("\nThis sequential approach improves accuracy when multiple")
-    print("rotation components are present.")
+    print("\nFast4DReg estimates rotation sequentially:")
+    print("  1. Alpha (XY plane) - on the raw data")
+    print("  2. Beta (ZX plane) - with alpha undone")
+    print("  3. Gamma (ZY plane) - with alpha and beta undone")
+    print("\nAll angles and the translation are then combined into one")
+    print("transform per timepoint and applied in a single pass.")
+    print("ZX/ZY are skipped for stacks with < 16 z-planes; give voxel_size")
+    print("for anisotropic data (read automatically from TIFF/OME metadata).")
     print()
 
     # Run with rotation correction enabled
@@ -213,63 +215,38 @@ def example_6_integration_workflow():
 
 
 def example_7_gpu_acceleration():
-    """Example 7: GPU acceleration - automatic detection and manual control."""
+    """Example 7: choosing the compute device (GPU / CPU)."""
     print("="*60)
-    print("Example 7: GPU Acceleration (Automatic Detection)")
+    print("Example 7: Compute devices")
     print("="*60)
 
-    from napari_fast4dreg import get_gpu_info
+    import time
+
+    from napari_fast4dreg import list_devices
 
     example_dir = Path(__file__).parent / "example_files"
 
-    print("\nGPU acceleration is AUTOMATICALLY DETECTED and enabled on import.")
-    print("NVIDIA GPUs are preferred over Intel GPUs.")
-    print("Requires: pip install pyclesperanto-prototype")
-    print()
+    print("\nDevices in auto-selection order (NVIDIA/AMD, then MPS/XPU, then CPU):")
+    for dev in list_devices():
+        print(f"  {dev.id:8s} {dev.label}")
 
-    # Check current GPU status
-    print(f"Current backend: {get_gpu_info()}")
-
-    # Check if GPU is already enabled from automatic detection
-    from napari_fast4dreg._fast4Dreg_functions import USE_GPU_ACCELERATION
-
-    if USE_GPU_ACCELERATION:
-        print("✓ GPU acceleration was automatically enabled!")
-        print("\nRunning registration with GPU acceleration...")
-
-        import time
-        start_time = time.time()
-
-        result = register_image_from_file(
-            example_dir / "xtitched_organoid_timelapse_ch0_cytosol_ch1_nuclei.tif",
-            axis_order="TZCYX",
-            ref_channel=1,
-            output_dir=example_dir / "api_output_example7_gpu",
-            correct_xy=True,
-            correct_z=True,
-            correct_rotation=True,
-            progress_callback=lambda msg: print(f"  {msg}"),
-        )
-
-        gpu_time = time.time() - start_time
-        print(f"\n  GPU processing time: {gpu_time:.1f}s")
-        print(f"  GPU device: {get_gpu_info()}")
-        print(f"  Output: {result['output_path']}")
-
-        # Show how to manually disable GPU
-        print("\n  You can manually disable GPU if needed:")
-        print("  set_gpu_acceleration(False)")
-        print("  Typical GPU speedup: 5-10x for transformation operations")
-    else:
-        print("✗ GPU acceleration not available (CPU mode)")
-        print(f"  Backend: {get_gpu_info()}")
-        print("\n  To enable GPU acceleration:")
-        print("  1. Install: pip install pyclesperanto-prototype")
-        print("  2. Ensure OpenCL-compatible GPU is available")
-        print("  3. Restart Python - GPU will be auto-detected")
-        print("\n  Or manually enable: set_gpu_acceleration(True)")
-        print("  Requires OpenCL-compatible GPU (NVIDIA, AMD, or Intel)")
-
+    start_time = time.time()
+    result = register_image_from_file(
+        example_dir / "xtitched_organoid_timelapse_ch0_cytosol_ch1_nuclei.tif",
+        axis_order="TZCYX",
+        ref_channel=1,
+        output_dir=example_dir / "api_output_example7_gpu",
+        correct_xy=True,
+        correct_z=True,
+        correct_rotation=True,
+        device="auto",          # or e.g. "cuda:1", "mps", "cpu"
+        progress_callback=lambda msg: print(f"  {msg}"),
+    )
+    print(f"\n  Device used: {result['device']}")
+    print(f"  Processing time: {time.time() - start_time:.1f}s")
+    print(f"  Output: {result['output_path']}")
+    for note in result["notes"]:
+        print(f"  note: {note}")
     print()
 
 

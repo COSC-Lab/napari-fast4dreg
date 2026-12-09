@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 
 [tool.black]
 line-length = 79
-target-version = ['py38', 'py39', 'py310', 'py312', 'py313', 'py314']
+target-version = ['py311', 'py312', 'py313']
 
 
 [tool.ruff]
@@ -28,6 +28,8 @@ lint.ignore = [
     "E501", # line too long. let black handle this
     "UP006", "UP007", # type annotation. As using magicgui require runtime type annotation then we disable this.
     "SIM117", # flake8-simplify - some of merged with statements are not looking great with black, reanble after drop python 3.9
+    "UP045", "UP035", # Optional/Union kept in public signatures for readability in the docs
+    "B905", # zip() strict= adds noise; all zips here pair equal-length axis tuples
 ]
 
 exclude = [
@@ -52,5 +54,12 @@ exclude = [
     "*_vendor*",
 ]
 
-target-version = "py38"
+target-version = "py311"
 fix = true
+
+
+[tool.pytest.ini_options]
+markers = [
+    "slow: long-running tests (large synthetic volumes, real example data)",
+    "gpu: needs a CUDA/ROCm device (also set FAST4DREG_TEST_DEVICE=cuda)",
+]
