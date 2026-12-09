@@ -118,7 +118,7 @@ Keyword-only (new in 0.3):
 | `min_rotation_confidence` | float | 3 | Reject rotation estimates with a weaker correlation peak (z-score; unrelated images score about 2, real rotations 4 and up) |
 | `output_chunks` | (z, y, x) | (≤32, ≤256, ≤256) | Chunk shape inside the output shards |
 | `tile_shape` | (z, y, x) | from `max_tile_mb` | Output tile = output shard (resampled and written in one go); multiple of `output_chunks` |
-| `max_tile_mb` | float | None (64) | Chunk-wise memory budget per block / tile; setting it selects chunk-wise; peak memory ≈ `num_workers × a few × max_tile_mb`, independent of the image size |
+| `max_tile_mb` | float | None (auto, 32–256) | Chunk-wise memory budget per block / tile, by default the largest that leaves room for 4 parallel tasks in the free memory; setting it selects chunk-wise; peak memory ≈ `num_workers × a few × max_tile_mb`, independent of the image size |
 | `memory_mode` | str | `"auto"` | `"auto"`: whole volumes when one volume task fits in the free memory (fastest), else chunk-wise, and chunk-wise restart after an out-of-memory error; `"whole"`: always whole volumes; `"chunked"`: always chunk-wise. Returned as `result["memory_mode"]` |
 | `output_name` | str | "registered" | Base name of the output files |
 | `export_data` | bool | True | Write drift CSV, transforms JSON and plot |

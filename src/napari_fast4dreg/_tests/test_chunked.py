@@ -339,3 +339,18 @@ def test_out_of_memory_in_whole_mode_restarts_chunked(tmp_path, monkeypatch):
     calls["n"] = 0                                     # forced whole: no fallback
     with pytest.raises(MemoryError):
         _register(img, tmp_path, "oom2", memory_mode="whole")
+
+
+def test_auto_tile_size_follows_free_memory(monkeypatch):
+    from napari_fast4dreg import _pipeline
+
+    GiB = 1024 * MiB
+    monkeypatch.setattr(_pipeline, "release_memory", lambda: None)
+    for free, expect in [(64 * GiB, 256), (int(0.5 * GiB), 32)]:
+        monkeypatch.setattr(_pipeline, "free_memory_bytes", lambda f=free: f)
+        assert _pipeline._auto_tile_mb(16) == expect
+    # 4 GiB job holding 1.3 GiB: a mid-size tile that still leaves 4 tasks room
+    monkeypatch.setattr(_pipeline, "free_memory_bytes", lambda: int(2.7 * GiB))
+    mb = _pipeline._auto_tile_mb(8)
+    assert 32 <= mb < 256
+    assert 4 * _pipeline._tile_task_bytes((int(mb * MiB) // 4,)) <= 0.7 * 2.7 * GiB + MiB

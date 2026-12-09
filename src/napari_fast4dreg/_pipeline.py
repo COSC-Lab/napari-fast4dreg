@@ -302,7 +302,8 @@ def _tile_task_bytes(tile):
 
 
 GiB = 1024 * MiB
-DEFAULT_TILE_MB = 64
+MIN_TILE_MB, MAX_TILE_MB = 32, 256     # automatic chunk-wise tile size range
+PARALLEL_TILES = 4                      # tasks the automatic tile size leaves room for
 MEMORY_MODES = {"auto": "auto", "whole": "whole", "whole_volume": "whole",
                 "in_memory": "whole", "chunked": "chunked", "chunkwise": "chunked",
                 "chunk_wise": "chunked"}
@@ -344,6 +345,18 @@ def _whole_volume_plan(in_shape, n_refs, dev):
     return True, need, free, "RAM"
 
 
+def _auto_tile_mb(workers):
+    """Default chunk-wise tile budget: the largest tile (32-256 MiB) whose
+    resampling workspace (``_tile_task_bytes``) still lets up to
+    ``PARALLEL_TILES`` tasks run at once in the free memory. Large tiles keep
+    the task count, shard writes and re-read tile margins low; torch
+    parallelises within a tile, so a few large tasks use all cores."""
+    release_memory()
+    per_task = free_memory_bytes() * 0.7 / max(1, min(int(workers), PARALLEL_TILES))
+    tile = (per_task - SAMPLE_VOXELS * 4 * 12 - 64 * MiB) / 5
+    return float(np.floor(np.clip(tile / MiB, MIN_TILE_MB, MAX_TILE_MB)))
+
+
 def _is_out_of_memory(exc):
     kinds = tuple({MemoryError, getattr(torch, "OutOfMemoryError", MemoryError),
                    getattr(torch.cuda, "OutOfMemoryError", MemoryError)})
@@ -375,7 +388,7 @@ def run_registration(image, **kwargs):
         torch.cuda.empty_cache()
     message = (
         f"Processing whole volumes ran out of memory ({reason}); restarted chunk-wise, "
-        f"in tiles of at most {kwargs.get('max_tile_mb') or DEFAULT_TILE_MB} MiB. This "
+        "in tiles sized to the free memory. This "
         "is slower but needs only about one tile of memory per worker. Pass "
         "memory_mode='chunked' to start chunk-wise directly.")
     retry = dict(kwargs, memory_mode="chunked")
@@ -561,21 +574,20 @@ def _run_registration(
     mode = _parse_memory_mode(memory_mode)
     if max_tile_mb is not None and not float(max_tile_mb) > 0:
         raise ValueError(f"max_tile_mb must be positive, got {max_tile_mb}.")
-    tile_mb = float(max_tile_mb) if max_tile_mb is not None else DEFAULT_TILE_MB
     vol_bytes = int(np.prod(in_shape)) * 4
+    why = f"memory_mode='{mode}'"
     if mode == "auto" and max_tile_mb is not None:
-        mode, memory_text = "chunked", f"chunk-wise (max_tile_mb={tile_mb:g})"
+        mode, why = "chunked", "max_tile_mb given"
     elif mode == "auto":
         fits, need, free, where = _whole_volume_plan(in_shape, len(refs), dev)
         mode = "whole" if fits else "chunked"
-        memory_text = (
-            f"whole volumes ({vol_bytes / GiB:.2f} GiB each as float32; "
-            f"{free / GiB:.1f} GiB {where} usable)" if fits else
-            f"chunk-wise in tiles of <= {tile_mb:g} MiB: whole volumes need about "
-            f"{need / GiB:.1f} GiB per task, only {free / GiB:.1f} GiB {where} usable")
-    else:
-        memory_text = ("whole volumes (memory_mode='whole')" if mode == "whole" else
-                       f"chunk-wise in tiles of <= {tile_mb:g} MiB (memory_mode='chunked')")
+        why = (f"{vol_bytes / GiB:.2f} GiB per float32 volume, {free / GiB:.1f} GiB "
+               f"{where} usable" if fits else
+               f"whole volumes need about {need / GiB:.1f} GiB per task, only "
+               f"{free / GiB:.1f} GiB {where} usable")
+    tile_mb = (float(max_tile_mb) if max_tile_mb is not None else _auto_tile_mb(workers))
+    memory_text = ("whole volumes" if mode == "whole" else
+                   f"chunk-wise in tiles of <= {tile_mb:g} MiB") + f" ({why})"
     if _state is not None:
         _state["mode"] = mode
     # Whole volumes are the chunk-wise code with a budget of two volumes:
@@ -865,7 +877,8 @@ def _run_registration(
             "crop_output": bool(crop_output), "normalize_channels": bool(normalize_channels),
             "max_rotation_deg": max_rotation_deg, "min_axial_planes": min_axial_planes,
             "min_rotation_confidence": min_rotation_confidence,
-            "tile_shape": list(tile), "max_tile_mb": tile_mb, "memory_mode": mode,
+            "tile_shape": list(tile), "memory_mode": mode,
+            "max_tile_mb": tile_mb if mode == "chunked" else None,
         },
         "notes": notes,
     }
