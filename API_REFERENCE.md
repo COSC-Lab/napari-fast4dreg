@@ -118,7 +118,8 @@ Keyword-only (new in 0.3):
 | `min_rotation_confidence` | float | 3 | Reject rotation estimates with a weaker correlation peak (z-score; unrelated images score about 2, real rotations 4 and up) |
 | `output_chunks` | (z, y, x) | (≤32, ≤256, ≤256) | Chunk shape inside the output shards |
 | `tile_shape` | (z, y, x) | from `max_tile_mb` | Output tile = output shard (resampled and written in one go); multiple of `output_chunks` |
-| `max_tile_mb` | float | 64 | Memory budget per block / tile; peak memory ≈ `num_workers × a few × max_tile_mb`, independent of the image size |
+| `max_tile_mb` | float | None (64) | Chunk-wise memory budget per block / tile; setting it selects chunk-wise; peak memory ≈ `num_workers × a few × max_tile_mb`, independent of the image size |
+| `memory_mode` | str | `"auto"` | `"auto"`: whole volumes when one volume task fits in the free memory (fastest), else chunk-wise, and chunk-wise restart after an out-of-memory error; `"whole"`: always whole volumes; `"chunked"`: always chunk-wise. Returned as `result["memory_mode"]` |
 | `output_name` | str | "registered" | Base name of the output files |
 | `export_data` | bool | True | Write drift CSV, transforms JSON and plot |
 
@@ -141,6 +142,7 @@ Dictionary containing:
     'crop_box': (lo, hi),            # output region in input voxels (zyx)
     'files': dict,                   # csv / transforms / plot paths
     'device': str,                   # device used
+    'memory_mode': str,              # 'whole' or 'chunked': how it ran
     'elapsed_s': float,              # run time in seconds
     # always:
     'notes': list,                   # warnings issued during the run (see below)
@@ -495,7 +497,7 @@ with warnings.catch_warnings():
 
 ## Tips
 
-1. **Large datasets**: processing is chunk-wise (blocks/tiles of `max_tile_mb`), so data larger than RAM works; pass dask arrays or file paths (TIFF/npy are memory-mapped, zarr read by chunk) instead of loading into RAM
+1. **Large datasets**: whole volumes are used while they fit in memory; otherwise processing is chunk-wise (blocks/tiles of `max_tile_mb`), so data larger than RAM works; pass dask arrays or file paths (TIFF/npy are memory-mapped, zarr read by chunk) instead of loading into RAM
 2. **Speed**: Disable rotation correction if not needed
 3. **Accuracy**: Use max projection for sparse bright features
 4. **Multi-channel**: Enable normalization if intensities differ greatly

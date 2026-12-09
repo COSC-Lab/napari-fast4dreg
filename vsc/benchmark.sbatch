@@ -29,11 +29,17 @@ DEVICE="${FAST4DREG_TEST_DEVICE:-cpu}"
 export MPLBACKEND=Agg
 echo "new: $(git -C "$REPO" log -1 --oneline)"
 echo "old: $(cat "$OLD_REPO/COMMIT" 2>/dev/null || git -C "$OLD_REPO" log -1 --oneline)"
+# Optional third version, e.g. the chunk-wise-only commit: MID_REPO=/path, MID_LABEL=chunked
+EXTRA=()
+if [ -n "${MID_REPO:-}" ]; then
+    EXTRA=(--repo "${MID_LABEL:-mid}=$MID_REPO")
+    echo "${MID_LABEL:-mid}: $(cat "$MID_REPO/COMMIT" 2>/dev/null || echo "$MID_REPO")"
+fi
 [ "$DEVICE" = cpu ] || nvidia-smi -L
 
 PY="$ENV_PREFIX/bin/python"
 "$PY" "$REPO/vsc/benchmark.py" gen --data "$DATA" --cases ${BENCH_CASES:-mid deep wide}
 "$PY" "$REPO/vsc/benchmark.py" all --data "$DATA" --device "$DEVICE" \
-    --repo "old=$OLD_REPO" --repo "new=$REPO" \
+    --repo "old=$OLD_REPO" "${EXTRA[@]}" --repo "new=$REPO" \
     --cases ${BENCH_CASES:-organoid mid deep wide} --reps "${BENCH_REPS:-2}"
 echo "Results in $DATA/benchmark_$DEVICE.json"

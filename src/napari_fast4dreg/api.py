@@ -59,7 +59,8 @@ def register_image(
     min_rotation_confidence: float = 3.0,
     output_chunks: Optional[Sequence[int]] = None,
     tile_shape: Optional[Sequence[int]] = None,
-    max_tile_mb: float = 64,
+    max_tile_mb: Optional[float] = None,
+    memory_mode: str = "auto",
     output_name: str = "registered",
     export_data: bool = True,
 ) -> dict[str, Any]:
@@ -70,10 +71,14 @@ def register_image(
     combined into one rigid transform per timepoint; the data is then
     resampled once, tile by tile, into an OME-Zarr store.
 
-    Everything is processed chunk-wise: the input is read in blocks of about
-    ``max_tile_mb``, projections are built block by block, and each output
-    tile is written as soon as it is done. Neither whole volumes nor whole
-    planes are held in memory, so stacks larger than RAM work, deep or wide.
+    By default (``memory_mode="auto"``) whole volumes are processed at a time
+    when they fit in the memory still free, which is fastest. When they do
+    not, processing switches to chunk-wise: the input is read in blocks of
+    about ``max_tile_mb``, projections are built block by block, and each
+    output tile is written as soon as it is done. Neither whole volumes nor
+    whole planes are then held in memory, so stacks larger than RAM work,
+    deep or wide. A whole-volume run that still runs out of memory is
+    restarted chunk-wise (with a warning).
 
     Parameters
     ----------
@@ -137,10 +142,18 @@ def register_image(
         Output tile = output shard: the unit that is resampled and written in
         one go. Default: chosen from ``max_tile_mb``, close to cubic (flat
         for thin stacks). Must be a multiple of ``output_chunks``.
-    max_tile_mb : float, default 64
-        Memory budget for one block / tile (float32). Every step works on
-        blocks of about this size, so peak memory is roughly
-        ``num_workers x a few x max_tile_mb`` regardless of the image size.
+    max_tile_mb : float, optional
+        Memory budget for one block / tile (float32) in chunk-wise mode
+        (default 64). Every step works on blocks of about this size, so peak
+        memory is roughly ``workers x ~9 x max_tile_mb`` plus about 1 GiB,
+        regardless of the image size. Setting it with ``memory_mode="auto"``
+        selects chunk-wise processing.
+    memory_mode : {"auto", "whole", "chunked"}, default "auto"
+        ``"auto"``: whole volumes when one volume task fits in the free memory
+        (about 5-6 float32 volumes; on a GPU also ~3 volumes of free GPU
+        memory), else chunk-wise. ``"whole"``: always whole volumes (fastest;
+        fails if memory runs out). ``"chunked"``: always chunk-wise (lowest
+        memory). The mode used is returned as ``memory_mode``.
     output_name : str, default "registered"
         Base name of the output files.
     export_data : bool, default True
@@ -161,7 +174,7 @@ def register_image(
         - ``transforms`` (T, 4, 4): drift matrices (physical units, zyx);
           registered(p) = raw_t(A_t @ p).
         - ``voxel_size``, ``confidence``, ``crop_box``, ``files``, ``device``,
-          ``elapsed_s``.
+          ``memory_mode`` ("whole" or "chunked"), ``elapsed_s``.
         Always:
         - ``notes``: list of warnings issued during the run (empty if none).
 
@@ -172,9 +185,9 @@ def register_image(
         the request cannot run: axis order that does not match the image,
         reference channel that does not exist, rotation switched on with no
         plane selected, unknown projection / reference mode, invalid voxel
-        size, unwritable output folder, unavailable device, or an image that
-        is not numeric. Also when ``crop_output`` finds no region that is
-        valid in every frame.
+        size, unwritable output folder, unavailable device, unknown
+        ``memory_mode``, or an image that is not numeric. Also when
+        ``crop_output`` finds no region that is valid in every frame.
 
     Warns
     -----
@@ -215,6 +228,7 @@ def register_image(
         output_chunks=output_chunks,
         tile_shape=tile_shape,
         max_tile_mb=max_tile_mb,
+        memory_mode=memory_mode,
         keep_temp_files=keep_temp_files,
         export_data=export_data,
     )

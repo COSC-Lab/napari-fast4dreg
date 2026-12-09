@@ -161,6 +161,17 @@ class Fast4DRegWidget(Container):
             "GPU, then the CPU. Choose a specific GPU, or CPU to keep the GPU free.")
         self.device_info = Label(value="")
         self.refresh_devices_btn = PushButton(text="Refresh devices")
+        self.memory_mode = create_widget(
+            annotation=str, label="Memory use", name="memory_mode",
+            widget_type="ComboBox", options={"choices": [
+                ("Auto: whole volumes if they fit", "auto"),
+                ("Whole volumes (fastest)", "whole"),
+                ("Chunk-wise (low memory)", "chunked")]})
+        self.memory_mode.value = "auto"
+        self.memory_mode.tooltip = (
+            "Auto processes whole volumes when they fit in the free memory (fastest) "
+            "and switches to chunk-wise tiles when they do not, or when a run runs "
+            "out of memory. Chunk-wise handles stacks larger than RAM.")
         self.refresh_devices_btn.changed.connect(self._refresh_devices)
         self.device.changed.connect(self._on_device_changed)
 
@@ -187,7 +198,7 @@ class Fast4DRegWidget(Container):
             self.image_layer, self.axes, self.voxel_size, self.ref_channel,
             self.normalize_channels, self.projection_type, self.reference_mode,
             self.output_path, self.device, self.device_info, self.refresh_devices_btn,
-            self.multichannel_mode, self.correct_xy, self.correct_z,
+            self.memory_mode, self.multichannel_mode, self.correct_xy, self.correct_z,
             self.correct_rotation, self.rotate_xy, self.rotate_zx, self.rotate_zy,
             self.max_rotation, self.min_axial_planes, self.crop_output, self.export_data,
             self.status_label, self.progress_bar, self.run_btn,
@@ -329,6 +340,7 @@ class Fast4DRegWidget(Container):
             "normalize_channels": self.normalize_channels.value,
             "voxel_size": self.voxel_size.value,
             "device": self.device.value,
+            "memory_mode": self.memory_mode.value,
             "max_rotation_deg": float(self.max_rotation.value),
             "min_axial_planes": int(self.min_axial_planes.value),
             "export_data": self.export_data.value,

@@ -141,21 +141,29 @@ def main():
             ok = [r for r in rs if "wall_s" in r]
             row[label] = (min(ok, key=lambda r: r["wall_s"]) if ok else rs[-1])
         labels = list(repos)
-        if len(labels) == 2 and all("wall_s" in row[k] for k in labels):
-            A, B = (row[k] for k in labels)
-            shape = (mc.CASES[c]["shape"][1:] if c in mc.CASES else (64, 128, 128))
-            row["ratio_" + "_over_".join(labels[::-1])] = round(B["wall_s"] / A["wall_s"], 2)
-            row["transform_diff_px"] = _point_error(A["transforms"], B["transforms"], shape)
-            if c in mc.CASES:
-                truth = mc._matrices(mc.CASES[c])
-                for k in labels:
+        shape = mc.CASES[c]["shape"][1:] if c in mc.CASES else (64, 128, 128)
+        base = row[labels[0]]
+        for k in labels[1:]:                      # every version against the first
+            if "wall_s" in base and "wall_s" in row[k]:
+                row[f"time_{k}_over_{labels[0]}"] = round(row[k]["wall_s"] / base["wall_s"], 2)
+                row[f"diff_{k}_vs_{labels[0]}_px"] = _point_error(
+                    base["transforms"], row[k]["transforms"], shape)
+        if c in mc.CASES:
+            truth = mc._matrices(mc.CASES[c])
+            for k in labels:
+                if "transforms" in row[k]:
                     row[f"{k}_error_px"] = _point_error(row[k]["transforms"], truth, shape)
+        for k in labels:
+            row[f"{k}_wall_s"] = row[k].get("wall_s")
+            row[f"{k}_peak_gib"] = row[k].get("peak_rss_gib")
         results.append(row)
         print(json.dumps({k: v for k, v in row.items() if k not in labels}), flush=True)
         for k in labels:
             if "stages" in row[k]:
                 print(f"  {k} stages: " + "; ".join(f"{s} {t:.1f}s" for s, t in row[k]["stages"]),
                       flush=True)
+            elif "error" in row[k]:
+                print(f"  {k} failed: {row[k]['error']}\n{row[k].get('tail', '')}", flush=True)
     (Path(a.data) / f"benchmark_{a.device}.json").write_text(json.dumps(results, indent=1))
 
 

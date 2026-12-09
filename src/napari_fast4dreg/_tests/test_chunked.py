@@ -257,13 +257,13 @@ def test_volume_workers_budget_free_memory(monkeypatch):
 
     GiB = 1024 * MiB
     monkeypatch.setattr(_pipeline, "release_memory", lambda: None)
-    monkeypatch.setattr(_pipeline, "available_memory_bytes", lambda: 4 * GiB)
-    monkeypatch.setattr(_pipeline, "process_rss_bytes", lambda: int(1.3 * GiB))
+    # a 4 GiB job whose process already holds 1.3 GiB
+    monkeypatch.setattr(_pipeline, "free_memory_bytes", lambda: int(2.7 * GiB))
     per_task = _pipeline._tile_task_bytes((256, 256, 256))       # one 64 MiB tile
     assert 512 * MiB <= per_task <= 640 * MiB                     # measured ~550 MiB
     n = _pipeline._volume_workers(per_task, 8)
     assert n >= 1 and 1.3 * GiB + n * per_task <= 4 * GiB          # fits the limit
-    monkeypatch.setattr(_pipeline, "process_rss_bytes", lambda: 5 * GiB)
+    monkeypatch.setattr(_pipeline, "free_memory_bytes", lambda: 0)
     assert _pipeline._volume_workers(per_task, 8) == 1            # never zero
 
 
@@ -272,3 +272,70 @@ def test_process_rss_and_release_memory():
 
     _device.release_memory()                                      # never raises
     assert _device.process_rss_bytes() >= 0
+    assert 0 <= _device.free_memory_bytes() <= _device.available_memory_bytes()
+
+
+# ---------------------------------------------------------------------------
+# memory_mode: whole volumes when they fit, chunk-wise otherwise / after OOM
+# ---------------------------------------------------------------------------
+
+def _register(img, tmp_path, name, **kw):
+    return register_image(img, axis_order="CTZYX", output_dir=tmp_path / name,
+                          device=DEVICE, export_data=False, **kw)
+
+
+def test_auto_uses_whole_volumes_when_they_fit(tmp_path):
+    img = _drifting_stack()
+    res = _register(img, tmp_path, "auto")
+    assert res["memory_mode"] == "whole"
+    shards = zarr.open_group(str(res["output_path"]), mode="r")["0"].shards
+    assert all(s >= n for s, n in zip(shards[2:], img.shape[2:]))   # one shard / volume
+
+
+def test_auto_goes_chunked_when_memory_is_short(tmp_path, monkeypatch):
+    from napari_fast4dreg import _pipeline
+
+    img = _drifting_stack()
+    whole = _register(img, tmp_path, "whole", memory_mode="whole")
+    monkeypatch.setattr(_pipeline, "free_memory_bytes", lambda: 4 * MiB)
+    low = _register(img, tmp_path, "low")
+    assert whole["memory_mode"] == "whole" and low["memory_mode"] == "chunked"
+    np.testing.assert_allclose(low["xy_drift"], whole["xy_drift"], atol=0.1)
+    np.testing.assert_allclose(low["z_drift"], whole["z_drift"], atol=0.1)
+    diff = np.abs(np.asarray(low["registered_image"]) - np.asarray(whole["registered_image"]))
+    assert diff.max() < 0.02 * img.max()
+
+
+def test_explicit_modes_and_tile_budget(tmp_path):
+    img = _drifting_stack()
+    assert _register(img, tmp_path, "c", memory_mode="chunked")["memory_mode"] == "chunked"
+    assert _register(img, tmp_path, "t", max_tile_mb=0.25)["memory_mode"] == "chunked"
+    assert _register(img, tmp_path, "w", memory_mode="whole",
+                     max_tile_mb=0.25)["memory_mode"] == "whole"
+    with pytest.raises(ValueError, match="Unknown memory_mode"):
+        _register(img, tmp_path, "x", memory_mode="sometimes")
+
+
+def test_out_of_memory_in_whole_mode_restarts_chunked(tmp_path, monkeypatch):
+    from napari_fast4dreg import Fast4DRegWarning, _pipeline
+
+    real = _pipeline.resample_volume
+    calls = {"n": 0}
+
+    def failing_once(*args, **kwargs):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise MemoryError("simulated: cannot allocate the output volume")
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(_pipeline, "resample_volume", failing_once)
+    img = _drifting_stack()
+    with pytest.warns(Fast4DRegWarning, match="ran out of memory"):
+        res = _register(img, tmp_path, "oom")
+    assert res["memory_mode"] == "chunked"
+    assert any("restarted chunk-wise" in n for n in res["notes"])
+    assert np.isfinite(np.asarray(res["registered_image"])).all()
+
+    calls["n"] = 0                                     # forced whole: no fallback
+    with pytest.raises(MemoryError):
+        _register(img, tmp_path, "oom2", memory_mode="whole")

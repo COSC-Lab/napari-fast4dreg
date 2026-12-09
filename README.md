@@ -301,7 +301,7 @@ Written to the output directory (`<name>` is `registered` for the API, `<layer>_
 ## Performance Tips
 
 - **Disk**: the input is staged once and the output written once; use a fast local or parallel filesystem (SSD/NVMe, or GPFS scratch on HPC) for the output directory.
-- **Memory**: everything is chunk-wise. The input is read in blocks of about `max_tile_mb` (default 64 MiB), projections are built block by block, and each output tile is written as soon as it is done. No step holds a whole volume or a whole plane, so stacks larger than RAM work, whether deep (many z-planes) or wide (large tiled planes). Peak memory is roughly `num_workers × a few × max_tile_mb`; the number of workers is limited automatically from the available (or Slurm-allocated) memory. Lower `max_tile_mb` or `num_workers=` on small machines.
+- **Memory** (`memory_mode`, widget: *Memory use*): by default (`"auto"`) whole volumes are processed at a time when one volume task fits in the memory still free (about 5–6 float32 volumes; on a GPU also ~3 volumes of free GPU memory). This is the fastest path. When they do not fit, processing switches to chunk-wise: the input is read in blocks of about `max_tile_mb` (default 64 MiB), projections are built block by block, and each output tile is written as soon as it is done. No step then holds a whole volume or a whole plane, so stacks larger than RAM work, deep or wide, at roughly `workers × ~9 × max_tile_mb` plus about 1 GiB. A whole-volume run that still runs out of memory restarts chunk-wise with a warning. Force a path with `memory_mode="whole"` or `"chunked"`; setting `max_tile_mb` also selects chunk-wise. The number of workers is limited automatically from the free (or Slurm-allocated) memory; the mode used is in the status line and in `result["memory_mode"]`.
 - **Large planes**: when a projection is bigger than one tile, drift is measured coarse to fine (a ≤ 2048 px preview, then a few full-resolution patches), so it is never loaded whole.
 - **Input chunks**: uncompressed TIFF and `.npy` are memory-mapped, so any region is read directly. Other inputs are read in their own chunks; if those are very large (e.g. one 16k × 16k compressed TIFF page), each is read whole once and a warning says so.
 - **Multi-channel reference**: Enable normalization when channels have vastly different intensities
@@ -360,7 +360,7 @@ Fixes:
 
 New:
 - One transform per timepoint, single resampling pass, seam-free tiling, sub-pixel translation
-- Fully chunk-wise, out-of-memory processing (`max_tile_mb`, `tile_shape`): bounded memory for deep and for wide stacks
+- Out-of-memory processing: whole volumes while they fit (fastest), otherwise fully chunk-wise with bounded memory for deep and wide stacks (`memory_mode`, `max_tile_mb`, `tile_shape`); automatic chunk-wise restart after an out-of-memory error
 - torch backend for NVIDIA/AMD/Apple/Intel GPUs with device dropdown; `list_devices()`, `set_device()`
 - Voxel size from file metadata, `voxel_size=` parameter
 - Synthetic round-trip test suite and VSC (Slurm) validation scripts in `vsc/`

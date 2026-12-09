@@ -397,6 +397,34 @@ def release_memory() -> None:
             ctypes.CDLL(name).malloc_trim(0)
 
 
+def _system_available_bytes():
+    """Memory the OS could hand out now (Linux MemAvailable, else psutil)."""
+    try:
+        with open("/proc/meminfo") as fh:
+            for line in fh:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    try:
+        import psutil
+
+        return int(psutil.virtual_memory().available)
+    except Exception:  # noqa: BLE001  (psutil missing or unsupported)
+        return None
+
+
+def free_memory_bytes() -> int:
+    """Memory this process can still allocate: the job limit (Slurm, else
+    physical RAM) minus what it already holds, capped by what the system
+    has available (other programs on a desktop, other jobs on a node)."""
+    free = available_memory_bytes() - process_rss_bytes()
+    system = _system_available_bytes()
+    if system is not None:
+        free = min(free, system)
+    return max(int(free), 0)
+
+
 def available_memory_bytes() -> int:
     """Rough memory available to this job (Slurm limit, else physical RAM)."""
     mb = os.environ.get("SLURM_MEM_PER_NODE")

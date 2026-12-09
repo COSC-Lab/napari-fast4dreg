@@ -49,11 +49,10 @@ from ._chunked import (
 )
 from ._device import (
     available_cpus,
-    available_memory_bytes,
     default_num_workers,
     device_for_run,
+    free_memory_bytes,
     probe,
-    process_rss_bytes,
     release_memory,
 )
 from ._estimate import (
@@ -290,8 +289,7 @@ def _volume_workers(bytes_per_task, num_workers):
     budgeting from the whole limit would over-commit small jobs.
     """
     release_memory()
-    free = available_memory_bytes() - process_rss_bytes()
-    budget = max(free, 0) * 0.7
+    budget = free_memory_bytes() * 0.7
     return int(max(1, min(num_workers, budget // max(int(bytes_per_task), 1))))
 
 
@@ -301,6 +299,87 @@ def _tile_task_bytes(tile):
     coordinates of one ``SAMPLE_VOXELS`` piece and torch temporaries."""
     n = int(np.prod(tile))
     return 5 * n * 4 + min(n, SAMPLE_VOXELS) * 4 * 12 + 64 * MiB
+
+
+GiB = 1024 * MiB
+DEFAULT_TILE_MB = 64
+MEMORY_MODES = {"auto": "auto", "whole": "whole", "whole_volume": "whole",
+                "in_memory": "whole", "chunked": "chunked", "chunkwise": "chunked",
+                "chunk_wise": "chunked"}
+
+
+def _parse_memory_mode(memory_mode):
+    key = str(memory_mode).strip().lower().replace("-", "_").replace(" ", "_")
+    if key not in MEMORY_MODES:
+        raise ValueError(
+            f"Unknown memory_mode {memory_mode!r}. Use 'auto' (whole volumes when they "
+            "fit in memory, otherwise chunk-wise), 'whole' (fastest, needs several "
+            "volumes of memory) or 'chunked' (about one tile of memory per worker).")
+    return MEMORY_MODES[key]
+
+
+def _whole_volume_plan(in_shape, n_refs, dev):
+    """Can one task hold whole volumes? Returns ``(fits, need, free, where)``.
+
+    One whole-volume task needs the largest of: pass 1 (the volume per
+    reference channel plus projections and the staged copy) and resampling
+    (input and output volume, coordinates, torch temporaries). On a CUDA /
+    ROCm GPU the volume, its output and the interpolation pieces must also
+    fit in free device memory.
+    """
+    vol = int(np.prod(in_shape)) * 4
+    need = max(vol * (n_refs + 4), _tile_task_bytes(in_shape))
+    release_memory()
+    free = int(free_memory_bytes() * 0.7)
+    if need > free:
+        return False, need, free, "RAM"
+    if dev.torch_device.type == "cuda":
+        try:
+            gpu_free, _ = torch.cuda.mem_get_info(dev.torch_device)
+        except Exception:  # noqa: BLE001  (no query: rely on the OOM fallback)
+            gpu_free = None
+        gpu_need = 3 * vol + SAMPLE_VOXELS * 4 * 12 + 256 * MiB
+        if gpu_free is not None and gpu_need > 0.9 * gpu_free:
+            return False, gpu_need, int(0.9 * gpu_free), "GPU memory"
+    return True, need, free, "RAM"
+
+
+def _is_out_of_memory(exc):
+    kinds = tuple({MemoryError, getattr(torch, "OutOfMemoryError", MemoryError),
+                   getattr(torch.cuda, "OutOfMemoryError", MemoryError)})
+    if isinstance(exc, kinds):
+        return True
+    return isinstance(exc, RuntimeError) and "out of memory" in str(exc).lower()
+
+
+def run_registration(image, **kwargs):
+    """Generator behind :func:`napari_fast4dreg.register_image` and the widget.
+
+    Yields progress events and returns the result dict. With
+    ``memory_mode="auto"`` (default) whole volumes are processed when they fit
+    in the free memory (fastest), otherwise chunk-wise. If a whole-volume run
+    still runs out of memory (a catchable MemoryError or GPU out-of-memory
+    error), it is restarted chunk-wise with a warning.
+    """
+    state = {}
+    try:
+        return (yield from _run_registration(image, _state=state, **kwargs))
+    except Exception as exc:  # noqa: BLE001  (re-raised unless out of memory)
+        key = str(kwargs.get("memory_mode", "auto")).strip().lower()
+        if not (_is_out_of_memory(exc) and MEMORY_MODES.get(key) == "auto"
+                and state.get("mode") == "whole"):
+            raise
+        reason = f"{type(exc).__name__}: {str(exc).splitlines()[0][:160] if str(exc) else ''}"
+    release_memory()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+    message = (
+        f"Processing whole volumes ran out of memory ({reason}); restarted chunk-wise, "
+        f"in tiles of at most {kwargs.get('max_tile_mb') or DEFAULT_TILE_MB} MiB. This "
+        "is slower but needs only about one tile of memory per worker. Pass "
+        "memory_mode='chunked' to start chunk-wise directly.")
+    retry = dict(kwargs, memory_mode="chunked")
+    return (yield from _run_registration(image, _state={}, _carry_notes=(message,), **retry))
 
 
 def _ref_reader(arr, t, refs, norm):
@@ -367,7 +446,7 @@ def _plot(path, df, title):
 # Pipeline
 # ---------------------------------------------------------------------------
 
-def run_registration(
+def _run_registration(
     image,
     *,
     axis_order="CTZYX",
@@ -392,10 +471,13 @@ def run_registration(
     proxy_voxels=4_000_000,
     output_chunks=None,
     tile_shape=None,
-    max_tile_mb=64,
+    max_tile_mb=None,
+    memory_mode="auto",
     keep_temp_files=False,
     export_data=True,
     swap_channels_and_time=False,
+    _state=None,
+    _carry_notes=(),
 ):
     t_start = time.time()
     notes = []
@@ -412,6 +494,9 @@ def run_registration(
         while pending:
             step, total, _ = event
             yield (step, total, f"Warning: {pending.pop(0)}")
+
+    for message in _carry_notes:
+        note(message)
 
     # ---- validate everything before touching the data --------------------------
     projection_type, reference_mode, planes = check_options(
@@ -473,9 +558,29 @@ def run_registration(
     est = _EstimationDevice(dev.torch_device if caps.fft else torch.device("cpu"), note)
     workers = int(num_workers or default_num_workers())
     torch.set_num_threads(max(1, available_cpus()))
-    if not float(max_tile_mb) > 0:
+    mode = _parse_memory_mode(memory_mode)
+    if max_tile_mb is not None and not float(max_tile_mb) > 0:
         raise ValueError(f"max_tile_mb must be positive, got {max_tile_mb}.")
-    budget = int(float(max_tile_mb) * MiB)
+    tile_mb = float(max_tile_mb) if max_tile_mb is not None else DEFAULT_TILE_MB
+    vol_bytes = int(np.prod(in_shape)) * 4
+    if mode == "auto" and max_tile_mb is not None:
+        mode, memory_text = "chunked", f"chunk-wise (max_tile_mb={tile_mb:g})"
+    elif mode == "auto":
+        fits, need, free, where = _whole_volume_plan(in_shape, len(refs), dev)
+        mode = "whole" if fits else "chunked"
+        memory_text = (
+            f"whole volumes ({vol_bytes / GiB:.2f} GiB each as float32; "
+            f"{free / GiB:.1f} GiB {where} usable)" if fits else
+            f"chunk-wise in tiles of <= {tile_mb:g} MiB: whole volumes need about "
+            f"{need / GiB:.1f} GiB per task, only {free / GiB:.1f} GiB {where} usable")
+    else:
+        memory_text = ("whole volumes (memory_mode='whole')" if mode == "whole" else
+                       f"chunk-wise in tiles of <= {tile_mb:g} MiB (memory_mode='chunked')")
+    if _state is not None:
+        _state["mode"] = mode
+    # Whole volumes are the chunk-wise code with a budget of two volumes:
+    # one block, one tile and one shard per volume, exact projections.
+    budget = 2 * vol_bytes + MiB if mode == "whole" else int(tile_mb * MiB)
 
     output_dir = check_output_dir(output_dir)
     tmp = output_dir / f"{output_name}_tmp"
@@ -508,7 +613,8 @@ def run_registration(
 
     start = progress.event(0, (
         f"Converting to dask array: {axis_order} {input_shape} -> TCZYX {data.shape}; "
-        f"blocks {block}; device {dev.label}; {workers} worker(s)"))
+        f"blocks {block}; device {dev.label}; {workers} worker(s); "
+        f"memory: {memory_text}"))
     yield start
     yield from flush_notes(start)
 
@@ -670,7 +776,7 @@ def run_registration(
 
         rot_ref = da.empty((n_t, *in_shape), chunks=rot_chunks, dtype=np.float32).map_blocks(
             rot_block, dtype=np.float32)
-        rworkers = _volume_workers(_tile_task_bytes(rtile), workers)
+        rworkers = _volume_workers(_tile_task_bytes(np.minimum(rtile, in_shape)), workers)
         if median:
             rot_arr = create_plain_array(tmp / "rotated_ref.zarr", (n_t, *in_shape),
                                          np.float32, (1, *rtile))
@@ -759,7 +865,7 @@ def run_registration(
             "crop_output": bool(crop_output), "normalize_channels": bool(normalize_channels),
             "max_rotation_deg": max_rotation_deg, "min_axial_planes": min_axial_planes,
             "min_rotation_confidence": min_rotation_confidence,
-            "tile_shape": list(tile), "max_tile_mb": float(max_tile_mb),
+            "tile_shape": list(tile), "max_tile_mb": tile_mb, "memory_mode": mode,
         },
         "notes": notes,
     }
@@ -791,7 +897,7 @@ def run_registration(
         lambda: dask.compute(*[dask.delayed(resample_task)(t, c, o0, o1)
                                for t in range(n_t) for c in range(n_c)
                                for o0, o1 in tiles]),
-        _volume_workers(_tile_task_bytes(tile), workers))
+        _volume_workers(_tile_task_bytes(np.minimum(tile, out_shape)), workers))
 
     # ---- exports ------------------------------------------------------------------
     def _conf(key):
@@ -859,6 +965,7 @@ def run_registration(
         "files": files,
         "notes": notes,
         "device": dev.label,
+        "memory_mode": mode,
         "elapsed_s": elapsed,
     }
 

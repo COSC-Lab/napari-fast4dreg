@@ -158,6 +158,7 @@ def _report(name, case, res, t0, prof):
            for t in range(len(true))]
     return {
         "case": name, "elapsed_s": elapsed, "device": res["device"],
+        "memory_mode": res.get("memory_mode"),
         "max_point_error_px": err, "xy_drift": np.asarray(res["xy_drift"]).tolist(),
         "z_drift": np.asarray(res["z_drift"]).tolist(),
         "rotation_zy": np.asarray(res["rotation_zy"]).tolist(),
@@ -187,7 +188,8 @@ def main():
     ap.add_argument("step", choices=["all", "generate", "run"])
     ap.add_argument("--out", required=True)
     ap.add_argument("--cases", nargs="+", default=list(CASES))
-    ap.add_argument("--max-tile-mb", type=float, default=64)
+    ap.add_argument("--max-tile-mb", type=float, default=None,
+                    help="default: memory_mode=auto (must pick chunk-wise here)")
     a = ap.parse_args()
     Path(a.out).mkdir(parents=True, exist_ok=True)
 
@@ -209,9 +211,9 @@ def main():
     for c in a.cases:
         _child(["generate", "--out", a.out, "--cases", c])
         # The registration child reports its own peak RSS (ru_maxrss of self).
+        tile_arg = [] if a.max_tile_mb is None else ["--max-tile-mb", str(a.max_tile_mb)]
         try:
-            result = _child(["run", "--out", a.out, "--cases", c,
-                             "--max-tile-mb", str(a.max_tile_mb)])
+            result = _child(["run", "--out", a.out, "--cases", c, *tile_arg])
         except RuntimeError as exc:
             print(f"{c}: FAILED\n{exc}")
             summary.append({"case": c, "error": str(exc)[-2000:]})
@@ -226,7 +228,8 @@ def main():
         summary.append(result)
         print(f"{c}: peak RSS {peak / 2**30:.2f} GiB (one float32 volume "
               f"{vol_f32 / 2**30:.2f} GiB), max point error "
-              f"{max(result['max_point_error_px']):.2f} px, {result['elapsed_s']:.0f} s")
+              f"{max(result['max_point_error_px']):.2f} px, {result['elapsed_s']:.0f} s, "
+              f"mode {result.get('memory_mode')}")
     (Path(a.out) / "memory_summary.json").write_text(json.dumps(summary, indent=2))
     sys.exit(0 if ok else 1)
 
