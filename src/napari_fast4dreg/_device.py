@@ -361,6 +361,42 @@ def configure_cpu_threads(dev: DeviceInfo, num_workers: int) -> None:
         torch.set_num_threads(max(1, available_cpus() // max(1, num_workers)))
 
 
+def process_rss_bytes() -> int:
+    """Resident memory of this process now (0 if it cannot be read)."""
+    try:
+        with open("/proc/self/statm") as fh:
+            return int(fh.read().split()[1]) * os.sysconf("SC_PAGE_SIZE")
+    except (OSError, ValueError, IndexError, AttributeError):
+        pass
+    try:  # macOS / BSD: peak, not current, so an upper bound
+        import resource
+        import sys
+
+        rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+        return int(rss) if sys.platform == "darwin" else int(rss) * 1024
+    except (ImportError, OSError, ValueError):
+        return 0
+
+
+def release_memory() -> None:
+    """Hand memory freed by the previous stage back to the OS.
+
+    glibc keeps freed blocks in its per-thread arenas; without a trim a
+    finished stage's buffers still count as resident memory (and against a
+    Slurm limit) while the next stage allocates its own.
+    """
+    import gc
+
+    gc.collect()
+    with contextlib.suppress(Exception):
+        import ctypes
+        import ctypes.util
+
+        name = ctypes.util.find_library("c")
+        if name:
+            ctypes.CDLL(name).malloc_trim(0)
+
+
 def available_memory_bytes() -> int:
     """Rough memory available to this job (Slurm limit, else physical RAM)."""
     mb = os.environ.get("SLURM_MEM_PER_NODE")

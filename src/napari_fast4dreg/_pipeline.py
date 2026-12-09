@@ -53,6 +53,8 @@ from ._device import (
     default_num_workers,
     device_for_run,
     probe,
+    process_rss_bytes,
+    release_memory,
 )
 from ._estimate import (
     coarse_to_fine_shift,
@@ -67,7 +69,7 @@ from ._io import (
     create_volume_array,
     parse_voxel_size,
 )
-from ._resample import project, resample_volume, tile_grid
+from ._resample import SAMPLE_VOXELS, project, resample_volume, tile_grid
 from ._validation import (
     Fast4DRegWarning,
     check_dtype,
@@ -280,8 +282,25 @@ def _previews(progress, tmp, tag, pxy, pzx, n_t, shape_zyx, gxy, gzx, workers):
 
 
 def _volume_workers(bytes_per_task, num_workers):
-    budget = available_memory_bytes() * 0.5
+    """Workers whose tasks fit in the memory still free.
+
+    Frees what the previous stage left behind first, then shares 70% of
+    (limit - current resident memory) out at ``bytes_per_task`` each. The
+    resident baseline (torch, zarr, the allocator) is often over 1 GiB, so
+    budgeting from the whole limit would over-commit small jobs.
+    """
+    release_memory()
+    free = available_memory_bytes() - process_rss_bytes()
+    budget = max(free, 0) * 0.7
     return int(max(1, min(num_workers, budget // max(int(bytes_per_task), 1))))
+
+
+def _tile_task_bytes(tile):
+    """Measured workspace of one resampling task (VSC memory check): the
+    output tile, its input bounding box as float32, the interpolation
+    coordinates of one ``SAMPLE_VOXELS`` piece and torch temporaries."""
+    n = int(np.prod(tile))
+    return 5 * n * 4 + min(n, SAMPLE_VOXELS) * 4 * 12 + 64 * MiB
 
 
 def _ref_reader(arr, t, refs, norm):
@@ -651,7 +670,7 @@ def run_registration(
 
         rot_ref = da.empty((n_t, *in_shape), chunks=rot_chunks, dtype=np.float32).map_blocks(
             rot_block, dtype=np.float32)
-        rworkers = _volume_workers(int(np.prod(rtile)) * 4 * 4 + 128 * MiB, workers)
+        rworkers = _volume_workers(_tile_task_bytes(rtile), workers)
         if median:
             rot_arr = create_plain_array(tmp / "rotated_ref.zarr", (n_t, *in_shape),
                                          np.float32, (1, *rtile))
@@ -772,7 +791,7 @@ def run_registration(
         lambda: dask.compute(*[dask.delayed(resample_task)(t, c, o0, o1)
                                for t in range(n_t) for c in range(n_c)
                                for o0, o1 in tiles]),
-        _volume_workers(int(np.prod(tile)) * 4 * 4 + 128 * MiB, workers))
+        _volume_workers(_tile_task_bytes(tile), workers))
 
     # ---- exports ------------------------------------------------------------------
     def _conf(key):

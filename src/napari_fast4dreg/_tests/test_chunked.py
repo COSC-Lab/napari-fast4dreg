@@ -250,3 +250,25 @@ def test_registered_image_chunks_are_tiles(tmp_path):
                [tuple(ch[0] for ch in reg.chunks)]) * 4 <= 0.25 * MiB
     with dask.config.set(scheduler="threads"):
         assert np.isfinite(reg[0, 1, 0].compute()).all()
+
+
+def test_volume_workers_budget_free_memory(monkeypatch):
+    from napari_fast4dreg import _pipeline
+
+    GiB = 1024 * MiB
+    monkeypatch.setattr(_pipeline, "release_memory", lambda: None)
+    monkeypatch.setattr(_pipeline, "available_memory_bytes", lambda: 4 * GiB)
+    monkeypatch.setattr(_pipeline, "process_rss_bytes", lambda: int(1.3 * GiB))
+    per_task = _pipeline._tile_task_bytes((256, 256, 256))       # one 64 MiB tile
+    assert 512 * MiB <= per_task <= 640 * MiB                     # measured ~550 MiB
+    n = _pipeline._volume_workers(per_task, 8)
+    assert n >= 1 and 1.3 * GiB + n * per_task <= 4 * GiB          # fits the limit
+    monkeypatch.setattr(_pipeline, "process_rss_bytes", lambda: 5 * GiB)
+    assert _pipeline._volume_workers(per_task, 8) == 1            # never zero
+
+
+def test_process_rss_and_release_memory():
+    from napari_fast4dreg import _device
+
+    _device.release_memory()                                      # never raises
+    assert _device.process_rss_bytes() >= 0
