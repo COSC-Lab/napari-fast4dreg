@@ -11,12 +11,18 @@ from typing import TYPE_CHECKING
 
 import dask.array as da
 import napari.layers
-from magicgui.widgets import Container, ProgressBar, PushButton, create_widget
+from magicgui.widgets import (
+    Container,
+    Label,
+    ProgressBar,
+    PushButton,
+    create_widget,
+)
 from napari.qt.threading import thread_worker
 from napari.utils.notifications import show_error, show_info, show_warning
 
 from ._axis_utils import convert_to_ctzyx
-from ._device import list_devices, resolve_device
+from ._device import describe, device_for_run, list_devices
 from ._io import parse_voxel_size
 from ._pipeline import run_registration
 from ._validation import (
@@ -147,14 +153,16 @@ class Fast4DRegWidget(Container):
             annotation=bool, label="Export CSV & Plots", name="export_data", value=True)
 
         self.device = create_widget(
-            annotation=str, label="Compute device", name="device", widget_type="ComboBox",
-            options={"choices": self._device_choices()})
+            annotation=str, label="Compute device (GPU / CPU)", name="device",
+            widget_type="ComboBox", options={"choices": self._device_choices()})
         self.device.value = "auto"
         self.device.tooltip = (
-            "Auto picks an NVIDIA/AMD GPU, then Apple MPS / Intel XPU, then CPU. "
-            "Pick a specific GPU here.")
+            "Where registration runs. Auto picks an NVIDIA/AMD GPU, then Apple / Intel "
+            "GPU, then the CPU. Choose a specific GPU, or CPU to keep the GPU free.")
+        self.device_info = Label(value="")
         self.refresh_devices_btn = PushButton(text="Refresh devices")
         self.refresh_devices_btn.changed.connect(self._refresh_devices)
+        self.device.changed.connect(self._on_device_changed)
 
         self.status_label = create_widget(
             annotation=str, label="Status", name="status", value="Ready",
@@ -178,12 +186,13 @@ class Fast4DRegWidget(Container):
         self.extend([
             self.image_layer, self.axes, self.voxel_size, self.ref_channel,
             self.normalize_channels, self.projection_type, self.reference_mode,
-            self.output_path, self.multichannel_mode, self.correct_xy, self.correct_z,
+            self.output_path, self.device, self.device_info, self.refresh_devices_btn,
+            self.multichannel_mode, self.correct_xy, self.correct_z,
             self.correct_rotation, self.rotate_xy, self.rotate_zx, self.rotate_zy,
             self.max_rotation, self.min_axial_planes, self.crop_output, self.export_data,
-            self.device, self.refresh_devices_btn, self.status_label, self.progress_bar,
-            self.run_btn,
+            self.status_label, self.progress_bar, self.run_btn,
         ])
+        self._on_device_changed()
         self._sync_rotation_widgets()
         self._on_layer_changed()
 
@@ -191,12 +200,12 @@ class Fast4DRegWidget(Container):
 
     @staticmethod
     def _device_choices():
+        """[("Auto -> <device>", "auto"), (label, id) for every GPU, ..., CPU]."""
         devices = list_devices()
         try:
-            best = resolve_device("auto", devices)
-            auto_label = f"Auto ({best.label})"
-        except Exception:  # noqa: BLE001
-            auto_label = "Auto"
+            auto_label = f"Auto -> {device_for_run('auto').label}"
+        except Exception as exc:  # noqa: BLE001  (e.g. a bad $FAST4DREG_DEVICE)
+            auto_label = f"Auto (unavailable: {exc})"
         return [(auto_label, "auto")] + [(d.label, d.id) for d in devices]
 
     def _refresh_devices(self):
@@ -205,7 +214,23 @@ class Fast4DRegWidget(Container):
         self.device.choices = choices
         values = [v for _, v in choices]
         self.device.value = current if current in values else "auto"
-        self.status_label.value = f"Found {len(values) - 1} device(s)"
+        n_gpu = sum(1 for v in values if v not in ("auto", "cpu"))
+        self.status_label.value = (
+            f"Found {n_gpu} GPU(s)" if n_gpu else
+            "No GPU found: running on the CPU. Install a GPU build of PyTorch to use "
+            "a GPU (see README).")
+        self._on_device_changed()
+
+    def _on_device_changed(self, *_):
+        """Self-test the chosen device and say what it will do."""
+        choice = self.device.value
+        try:
+            dev_id = device_for_run(choice).id if choice == "auto" else choice
+            text = describe(dev_id)
+        except Exception as exc:  # noqa: BLE001
+            text = f"Cannot use this device: {exc}"
+        self.device_info.value = text
+        self.device_info.tooltip = text
 
     # ---- layer metadata ------------------------------------------------------
 

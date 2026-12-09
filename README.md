@@ -114,7 +114,7 @@ Device selection (`device="auto"`): NVIDIA/AMD first (the GPU with the most free
 ```python
 from napari_fast4dreg import list_devices, set_device
 for d in list_devices():
-    print(d.label)          # e.g. "cuda:0 - NVIDIA RTX 5000 Ada (32 GB)", ..., "cpu - 16 threads"
+    print(d.id, d.label)    # e.g. "cuda:0 GPU 0: NVIDIA RTX 5000 Ada (32 GB) [cuda:0]", ..., "cpu CPU (16 threads) [cpu]"
 set_device("cuda:0")
 ```
 

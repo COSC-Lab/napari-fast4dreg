@@ -320,8 +320,16 @@ def run_registration(
         note(message)
     axial = [p for p in rot_planes if p in ("zx", "zy")]
 
-    dev = device_for_run(device)
+    with warnings.catch_warnings(record=True) as device_warnings:
+        warnings.simplefilter("always")
+        dev = device_for_run(device)
+    for w in device_warnings:
+        note(f"{w.message} Choose another device in the dropdown / device=... "
+             "to avoid this.")
     caps = probe(dev.id)
+    if not caps.fft and not dev.is_cpu:
+        note(f"{dev.label} has no usable FFT: drift estimation runs on the CPU, "
+             "resampling on the GPU.")
     est = _EstimationDevice(dev.torch_device if caps.fft else torch.device("cpu"), note)
     workers = int(num_workers or default_num_workers())
     torch.set_num_threads(max(1, available_cpus()))

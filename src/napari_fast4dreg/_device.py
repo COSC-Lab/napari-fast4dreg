@@ -89,8 +89,11 @@ def _cuda_devices() -> list[DeviceInfo]:
                 free, _ = torch.cuda.mem_get_info(i)
             except Exception:  # noqa: BLE001
                 free = None
-            out.append(DeviceInfo(f"cuda:{i}", f"cuda:{i} - {name}{_fmt_mem(total)}",
-                                  kind, 0, free))
+            vendor = "AMD" if kind == "amd" else "NVIDIA"
+            if vendor.lower() in name.lower():
+                vendor = ""
+            label = f"GPU {i}: {vendor + ' ' if vendor else ''}{name}{_fmt_mem(total)} [cuda:{i}]"
+            out.append(DeviceInfo(f"cuda:{i}", label, kind, 0, free))
     except Exception as exc:  # noqa: BLE001
         warnings.warn(f"CUDA/ROCm enumeration failed: {exc}", stacklevel=2)
     return out
@@ -100,7 +103,7 @@ def _mps_devices() -> list[DeviceInfo]:
     try:
         mps = getattr(torch.backends, "mps", None)
         if mps is not None and mps.is_available():
-            return [DeviceInfo("mps", "mps - Apple GPU (Metal)", "mps", 1)]
+            return [DeviceInfo("mps", "GPU: Apple Silicon (Metal) [mps]", "mps", 1)]
     except Exception:  # noqa: BLE001
         pass
     return []
@@ -117,14 +120,14 @@ def _xpu_devices() -> list[DeviceInfo]:
                 name = xpu.get_device_name(i)
             except Exception:  # noqa: BLE001
                 name = "Intel GPU"
-            out.append(DeviceInfo(f"xpu:{i}", f"xpu:{i} - {name}", "xpu", 1))
+            out.append(DeviceInfo(f"xpu:{i}", f"GPU {i}: {name} [xpu:{i}]", "xpu", 1))
     except Exception:  # noqa: BLE001
         pass
     return out
 
 
 def _cpu_device() -> DeviceInfo:
-    return DeviceInfo("cpu", f"cpu - {available_cpus()} threads", "cpu", 2)
+    return DeviceInfo("cpu", f"CPU ({available_cpus()} threads) [cpu]", "cpu", 2)
 
 
 def auto_order(devices: list[DeviceInfo]) -> list[DeviceInfo]:
@@ -176,6 +179,21 @@ def _probe_uncached(device_id: str) -> Capabilities:
     except Exception:  # noqa: BLE001
         gs_ok = False
     return Capabilities(True, fft_ok, gs_ok)
+
+
+def describe(device_id: str) -> str:
+    """One line on what a device can do, for the widget and logs."""
+    caps = probe(device_id)
+    if not caps.usable:
+        return f"{device_id} failed its self-test ({caps.error}); the next device will be used."
+    if device_id == "cpu":
+        return "Runs on the CPU."
+    parts = []
+    if not caps.fft:
+        parts.append("drift estimation falls back to the CPU (no FFT support)")
+    if not caps.grid_sample_3d:
+        parts.append("resampling uses the portable kernel (no 3D grid_sample; slower)")
+    return f"{device_id} ready" + (": " + "; ".join(parts) + "." if parts else ": all steps on the GPU.")
 
 
 def probe(device_id: str) -> Capabilities:
