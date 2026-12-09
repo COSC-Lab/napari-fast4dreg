@@ -207,11 +207,12 @@ class _MaxResult(Callback):
     def __init__(self):
         super().__init__()
         self.max = 0
+        self.key = None
 
     def _posttask(self, key, result, dsk, state, worker_id):
         n = getattr(result, "nbytes", 0)
-        if isinstance(n, int):
-            self.max = max(self.max, n)
+        if isinstance(n, int) and n > self.max:
+            self.max, self.key = n, key
 
 
 def _drifting_stack():
@@ -226,7 +227,7 @@ def test_pipeline_tasks_stay_within_budget(tmp_path):
     with _MaxResult() as cb:
         small = register_image(img, axis_order="CTZYX", output_dir=tmp_path / "a",
                                device=DEVICE, export_data=False, max_tile_mb=budget_mb)
-    assert cb.max <= 2 * budget_mb * MiB, cb.max
+    assert cb.max <= 2 * budget_mb * MiB, (cb.max, cb.key)
 
     shards = zarr.open_group(str(small["output_path"]), mode="r")["0"].shards
     assert np.prod(shards[2:]) * 4 <= budget_mb * MiB

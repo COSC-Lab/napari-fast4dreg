@@ -482,7 +482,10 @@ def run_registration(
              f"the data in smaller chunks (zarr, tiled TIFF) or pass a dask array "
              f"with smaller chunks.")
     block, in_inner = block_plan(native, in_shape, budget, 4, multiple_of=factors)
-    data = data.rechunk((1, 1, *block))
+    # Cap dask's intermediate rechunk blocks at the budget (its default,
+    # array.chunk-size, would merge whole volumes on the way).
+    data = data.rechunk((1, 1, *block), block_size_limit=max(
+        budget, native_bytes, int(np.prod(block)) * dtype.itemsize))
 
     start = progress.event(0, (
         f"Converting to dask array: {axis_order} {input_shape} -> TCZYX {data.shape}; "
