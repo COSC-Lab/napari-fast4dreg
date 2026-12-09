@@ -74,8 +74,7 @@ def test_register_image_basic(test_image_5d, temp_output_dir):
     assert result['output_path'].exists()
 
     # Check temp files were cleaned up
-    assert not (temp_output_dir / "tmp_data_1.zarr").exists()
-    assert not (temp_output_dir / "tmp_data_2.zarr").exists()
+    assert not (temp_output_dir / "registered_tmp").exists()
 
 
 def test_register_image_all_corrections(test_image_5d, temp_output_dir):
@@ -141,8 +140,7 @@ def test_register_image_keep_temp_files(test_image_5d, temp_output_dir):
     )
 
     # Check temp files exist
-    assert (temp_output_dir / "tmp_data_1.zarr").exists() or \
-           (temp_output_dir / "tmp_data_2.zarr").exists()
+    assert (temp_output_dir / "registered_tmp" / "input.zarr").exists()
 
 
 def test_register_image_no_drifts(test_image_5d, temp_output_dir):

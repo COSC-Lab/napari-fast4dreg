@@ -1,12 +1,13 @@
-__version__ = "0.2.7"
-__tag__ = "v0.27"
+__version__ = "0.3.0"
+__tag__ = "v0.3.0"
 
+from ._device import get_device, list_devices, set_device
 from ._fast4Dreg_functions import get_gpu_info, set_gpu_acceleration
 from .api import fast4dreg, register, register_image, register_image_from_file
 
 try:
     from ._widget import Fast4DReg_widget
-except Exception:  # pragma: no cover - optional napari dependency
+except Exception:  # noqa: BLE001  # pragma: no cover - optional napari dependency
     def Fast4DReg_widget(*args, **kwargs):
         raise ImportError(
             "Fast4DReg_widget requires napari and Qt dependencies. "
@@ -19,6 +20,9 @@ __all__ = (
     "register_image_from_file",
     "fast4dreg",
     "register",
+    "list_devices",
+    "set_device",
+    "get_device",
     "set_gpu_acceleration",
     "get_gpu_info",
 )

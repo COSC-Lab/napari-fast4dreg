@@ -28,11 +28,14 @@ def test_Fast4DReg_widget():
     assert hasattr(widget, 'export_data')
     assert hasattr(widget, 'progress_bar')
     assert hasattr(widget, 'run_btn')
+    assert hasattr(widget, 'device')
+    assert hasattr(widget, 'voxel_size')
+    assert widget.device.value == "auto"
 
     # Check default values
     assert widget.correct_xy.value == True
     assert widget.correct_z.value == True
-    assert widget.correct_rotation.value == True
+    assert widget.correct_rotation.value == False  # off by default since 0.3
     assert widget.crop_output.value == False  # Updated default
     assert widget.projection_type.value == "Average"
     assert widget.reference_mode.value == "Relative"

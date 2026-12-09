@@ -1,0 +1,243 @@
+"""Zarr (v3) storage, OME-Zarr output and file readers with voxel sizes."""
+
+from __future__ import annotations
+
+import math
+import re
+import warnings
+from pathlib import Path
+
+import dask.array as da
+import numpy as np
+import zarr
+from zarr.codecs import BloscCodec
+
+__all__ = [
+    "parse_voxel_size",
+    "create_volume_array",
+    "create_plain_array",
+    "create_ome_zarr",
+    "read_image",
+]
+
+DIMS_TCZYX = ["t", "c", "z", "y", "x"]
+
+
+def _compressor():
+    return BloscCodec(cname="zstd", clevel=3, shuffle="bitshuffle")
+
+
+def parse_voxel_size(voxel_size):
+    """None, a 3-sequence or a "z,y,x" string -> (z, y, x) floats or None."""
+    if voxel_size is None:
+        return None
+    if isinstance(voxel_size, str):
+        parts = [p for p in re.split(r"[,\s;]+", voxel_size.strip()) if p]
+        if not parts:
+            return None
+        voxel_size = parts
+    vals = tuple(float(v) for v in voxel_size)
+    if len(vals) == 2:          # (y, x) for 2D data
+        vals = (1.0, *vals)
+    if len(vals) != 3 or any(not math.isfinite(v) or v <= 0 for v in vals):
+        raise ValueError(f"voxel_size must be three positive numbers (z, y, x), got {voxel_size!r}")
+    return vals
+
+
+def default_inner_chunks(shape_zyx):
+    z, y, x = (int(s) for s in shape_zyx)
+    return (max(1, min(z, 32)), max(1, min(y, 256)), max(1, min(x, 256)))
+
+
+def _shard_for(shape_zyx, inner):
+    return tuple(int(math.ceil(s / c) * c) for s, c in zip(shape_zyx, inner))
+
+
+def create_volume_array(store, shape_tczyx, dtype, *, inner=None, name=None,
+                        overwrite=True):
+    """TCZYX zarr v3 array with one shard per (t, c) volume.
+
+    Writing a whole (t, c) volume touches exactly one shard, so parallel
+    writers that each own one (t, c) never race on the same shard file.
+    ``store`` is a path, or a zarr Group when ``name`` is given.
+    """
+    shape_tczyx = tuple(int(s) for s in shape_tczyx)
+    inner = tuple(inner or default_inner_chunks(shape_tczyx[2:]))
+    kwargs = {
+        "shape": shape_tczyx,
+        "dtype": np.dtype(dtype),
+        "chunks": (1, 1, *inner),
+        "shards": (1, 1, *_shard_for(shape_tczyx[2:], inner)),
+        "compressors": _compressor(),
+        "fill_value": 0,
+        "dimension_names": DIMS_TCZYX,
+        "overwrite": overwrite,
+    }
+    if name is not None:
+        return store.create_array(name, **kwargs)
+    return zarr.create_array(store=str(store), zarr_format=3, **kwargs)
+
+
+def create_plain_array(store, shape, dtype, chunks, overwrite=True):
+    """Unsharded zarr v3 array (projections, proxies: one chunk per frame)."""
+    return zarr.create_array(
+        store=str(store), shape=tuple(int(s) for s in shape), dtype=np.dtype(dtype),
+        chunks=tuple(int(c) for c in chunks), compressors=_compressor(),
+        fill_value=0, zarr_format=3, overwrite=overwrite,
+    )
+
+
+def create_ome_zarr(path, shape_tczyx, dtype, *, voxel_size, unit=None,
+                    name="registered", inner=None, attributes=None):
+    """OME-Zarr 0.5 image (zarr v3, TCZYX) with a single resolution level.
+
+    Returns the full-resolution array (path "0").
+    """
+    root = zarr.open_group(str(path), mode="w", zarr_format=3)
+    arr = create_volume_array(root, shape_tczyx, dtype, inner=inner, name="0")
+    space = {"type": "space"}
+    if unit:
+        space["unit"] = unit
+    axes = [
+        {"name": "t", "type": "time"},
+        {"name": "c", "type": "channel"},
+        {"name": "z", **space},
+        {"name": "y", **space},
+        {"name": "x", **space},
+    ]
+    scale = [1.0, 1.0, *[float(v) for v in voxel_size]]
+    root.attrs["ome"] = {
+        "version": "0.5",
+        "multiscales": [{
+            "name": name,
+            "axes": axes,
+            "datasets": [{
+                "path": "0",
+                "coordinateTransformations": [{"type": "scale", "scale": scale}],
+            }],
+        }],
+    }
+    if attributes:
+        for key, value in attributes.items():
+            root.attrs[key] = value
+    return arr
+
+
+# ---------------------------------------------------------------------------
+# Readers
+# ---------------------------------------------------------------------------
+
+_UNIT_ALIASES = {
+    "micron": "micrometer", "um": "micrometer", "µm": "micrometer",
+    "\\u00b5m": "micrometer", "microns": "micrometer", "micrometer": "micrometer",
+    "nm": "nanometer", "nanometer": "nanometer", "mm": "millimeter",
+}
+
+
+def _norm_unit(unit):
+    if not unit:
+        return None
+    return _UNIT_ALIASES.get(str(unit).strip().lower(), str(unit))
+
+
+def _tiff_voxel_size(tif):
+    """(voxel_size_zyx or None, unit or None) from OME or ImageJ metadata."""
+    try:
+        if tif.is_ome and tif.ome_metadata:
+            m = re.search(r"<Pixels\b[^>]*>", tif.ome_metadata)
+            if m:
+                attrs = dict(re.findall(r'(\w+)="([^"]*)"', m.group(0)))
+                xs = attrs.get("PhysicalSizeX")
+                ys = attrs.get("PhysicalSizeY")
+                zs = attrs.get("PhysicalSizeZ", "1")
+                if xs and ys:
+                    unit = _norm_unit(attrs.get("PhysicalSizeXUnit", "µm"))
+                    return (float(zs), float(ys), float(xs)), unit
+        if tif.is_imagej:
+            meta = tif.imagej_metadata or {}
+            page = tif.pages[0]
+            tags = page.tags
+            if "XResolution" in tags and "YResolution" in tags:
+                xr = tags["XResolution"].value
+                yr = tags["YResolution"].value
+                vx = xr[1] / xr[0] if xr[0] else None
+                vy = yr[1] / yr[0] if yr[0] else None
+                if vx and vy:
+                    vz = float(meta.get("spacing", 1.0))
+                    return (vz, float(vy), float(vx)), _norm_unit(meta.get("unit"))
+    except Exception as exc:  # noqa: BLE001
+        warnings.warn(f"Could not read voxel size from TIFF metadata: {exc}", stacklevel=2)
+    return None, None
+
+
+def _ome_multiscale(attrs):
+    ome = attrs.get("ome", attrs)
+    ms = ome.get("multiscales") if isinstance(ome, dict) else None
+    return ms[0] if ms else None
+
+
+def _voxel_from_multiscale(ms):
+    try:
+        names = [a["name"] if isinstance(a, dict) else a for a in ms["axes"]]
+        units = [a.get("unit") if isinstance(a, dict) else None for a in ms["axes"]]
+        scale = None
+        for ct in ms["datasets"][0].get("coordinateTransformations", []):
+            if ct.get("type") == "scale":
+                scale = ct["scale"]
+        if scale is None:
+            return None, None
+        voxel = tuple(float(scale[names.index(ax)]) if ax in names else 1.0 for ax in "zyx")
+        unit = next((u for n, u in zip(names, units) if n in "zyx" and u), None)
+        return voxel, _norm_unit(unit)
+    except (KeyError, ValueError, IndexError, TypeError):
+        return None, None
+
+
+def read_image(filepath):
+    """Open an image lazily.
+
+    Returns ``(dask_array, voxel_size_zyx or None, unit or None)``. Supports
+    TIFF / OME-TIFF (tifffile), NumPy ``.npy`` (memory-mapped) and Zarr v2/v3
+    including OME-Zarr groups (the first resolution level is used).
+    """
+    path = Path(filepath)
+    suffix = path.suffix.lower()
+
+    if suffix in (".tif", ".tiff"):
+        import tifffile
+
+        with tifffile.TiffFile(str(path)) as tif:
+            voxel, unit = _tiff_voxel_size(tif)
+        try:
+            store = tifffile.imread(str(path), aszarr=True)
+            z = zarr.open(store, mode="r")
+            if isinstance(z, zarr.Group):
+                z = z[sorted(z.array_keys())[0]]
+            image = da.from_zarr(z)
+        except Exception as exc:  # noqa: BLE001
+            warnings.warn(
+                f"Lazy TIFF access failed ({exc}); reading the file into memory.",
+                stacklevel=2,
+            )
+            image = da.from_array(tifffile.imread(str(path)))
+        return image, voxel, unit
+
+    if suffix == ".npy":
+        return da.from_array(np.load(str(path), mmap_mode="r")), None, None
+
+    if suffix == ".zarr" or path.is_dir():
+        node = zarr.open(str(path), mode="r")
+        voxel = unit = None
+        if isinstance(node, zarr.Group):
+            ms = _ome_multiscale(dict(node.attrs))
+            if ms:
+                voxel, unit = _voxel_from_multiscale(ms)
+                node = node[ms["datasets"][0]["path"]]
+            else:
+                keys = sorted(node.array_keys())
+                if not keys:
+                    raise ValueError(f"No arrays found in zarr group {path}")
+                node = node[keys[0]]
+        return da.from_zarr(node), voxel, unit
+
+    raise ValueError(f"Unsupported file format: {path.suffix}")
