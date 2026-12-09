@@ -302,8 +302,8 @@ def _tile_task_bytes(tile):
 
 
 GiB = 1024 * MiB
-MIN_TILE_MB, MAX_TILE_MB = 32, 256     # automatic chunk-wise tile size range
-PARALLEL_TILES = 4                      # tasks the automatic tile size leaves room for
+MIN_TILE_MB, MAX_TILE_MB = 32, 512     # automatic chunk-wise tile size range
+PARALLEL_TILES = 2                      # tasks the automatic tile size leaves room for
 MEMORY_MODES = {"auto": "auto", "whole": "whole", "whole_volume": "whole",
                 "in_memory": "whole", "chunked": "chunked", "chunkwise": "chunked",
                 "chunk_wise": "chunked"}
@@ -346,7 +346,7 @@ def _whole_volume_plan(in_shape, n_refs, dev):
 
 
 def _auto_tile_mb(workers):
-    """Default chunk-wise tile budget: the largest tile (32-256 MiB) whose
+    """Default chunk-wise tile budget: the largest tile (32-512 MiB) whose
     resampling workspace (``_tile_task_bytes``) still lets up to
     ``PARALLEL_TILES`` tasks run at once in the free memory. Large tiles keep
     the task count, shard writes and re-read tile margins low; torch

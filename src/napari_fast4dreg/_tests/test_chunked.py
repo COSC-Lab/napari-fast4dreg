@@ -346,11 +346,12 @@ def test_auto_tile_size_follows_free_memory(monkeypatch):
 
     GiB = 1024 * MiB
     monkeypatch.setattr(_pipeline, "release_memory", lambda: None)
-    for free, expect in [(64 * GiB, 256), (int(0.5 * GiB), 32)]:
+    for free, expect in [(64 * GiB, 512), (int(0.5 * GiB), 32)]:
         monkeypatch.setattr(_pipeline, "free_memory_bytes", lambda f=free: f)
         assert _pipeline._auto_tile_mb(16) == expect
-    # 4 GiB job holding 1.3 GiB: a mid-size tile that still leaves 4 tasks room
+    # 4 GiB job holding 1.3 GiB: a smaller tile that still leaves 2 tasks room
     monkeypatch.setattr(_pipeline, "free_memory_bytes", lambda: int(2.7 * GiB))
     mb = _pipeline._auto_tile_mb(8)
-    assert 32 <= mb < 256
-    assert 4 * _pipeline._tile_task_bytes((int(mb * MiB) // 4,)) <= 0.7 * 2.7 * GiB + MiB
+    assert 32 <= mb < 512
+    assert 2 * _pipeline._tile_task_bytes((int(mb * MiB) // 4,)) <= 0.7 * 2.7 * GiB + MiB
+    assert _pipeline._auto_tile_mb(1) >= mb                       # one worker: room for more

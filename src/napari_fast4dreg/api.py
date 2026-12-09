@@ -144,8 +144,8 @@ def register_image(
         for thin stacks). Must be a multiple of ``output_chunks``.
     max_tile_mb : float, optional
         Memory budget for one block / tile (float32) in chunk-wise mode.
-        Default: sized to the free memory, the largest tile between 32 and
-        256 MiB that still lets up to 4 tasks run at once. Every step works
+        Default 512 MiB, lowered automatically (down to 32 MiB) when the free
+        memory cannot hold two such tasks at once. Every step works
         on blocks of about this size, so peak memory is roughly
         ``workers x ~6 x max_tile_mb`` plus about 1.5 GiB, regardless of the
         image size. Setting it with ``memory_mode="auto"`` selects chunk-wise
