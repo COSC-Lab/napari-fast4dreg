@@ -78,7 +78,7 @@ def _shift_from_cross_power(product: torch.Tensor, upsample_factor: int):
     peak = int(torch.argmax(cc).item())
     conf = float(((cc.max() - cc.mean()) / (cc.std() + 1e-12)).item())
     maxima = np.array(np.unravel_index(peak, tuple(shape)), dtype=float)
-    mid = np.fix(shape / 2)
+    mid = np.trunc(shape / 2)
     wrap = maxima > mid
     maxima[wrap] -= shape[wrap]
 
@@ -87,7 +87,7 @@ def _shift_from_cross_power(product: torch.Tensor, upsample_factor: int):
         uf = float(upsample_factor)
         shifts = np.round(maxima * uf) / uf
         region = int(math.ceil(uf * 1.5))
-        dftshift = np.fix(region / 2.0)
+        dftshift = np.trunc(region / 2.0)
         offsets = dftshift - shifts * uf
         up = _upsampled_dft(product.conj(), region, int(uf), offsets).conj().abs()
         idx = np.array(np.unravel_index(int(torch.argmax(up).item()), tuple(up.shape)), float)

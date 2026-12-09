@@ -357,8 +357,8 @@ def test_api_aliases():
 def example_files_dir():
     """Get path to example_files directory."""
     # Assuming tests are run from package root or within src structure
-    test_dir = Path(__file__).parent
-    example_dir = test_dir.parent.parent.parent.parent / "example_files"
+    # <repo>/src/napari_fast4dreg/_tests/test_api.py -> <repo>/example_files
+    example_dir = Path(__file__).resolve().parents[3] / "example_files"
 
     # Alternative: try to find it relative to common locations
     if not example_dir.exists():
