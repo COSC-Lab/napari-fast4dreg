@@ -45,6 +45,8 @@ This is a Python port of the original Fast4DReg Fiji Plugin, with added rotation
 
 ## Installation
 
+> **⚠️ Upgrading from 0.2? Version 0.3.0 has breaking changes.** It needs Python ≥ 3.11 and zarr ≥ 3, and it adds torch as a dependency. The output is now OME-Zarr 0.5 in TCZYX order; `output_format="legacy"` gives the old layout. `correct_rotation` now defaults to `False`. The 0.2 API (functions, parameters, result keys) is unchanged. See [CHANGELOG.md](CHANGELOG.md) for the full list. To stay on 0.2, use `pip install "napari-fast4dreg<0.3"`.
+
 ### Quick Install (with pip)
 
 You can install `napari-fast4dreg` via [pip]:
@@ -350,7 +352,7 @@ To turn warnings into errors in a script, use `warnings.simplefilter("error", na
 
 ### 0.3.0
 
-**⚠️ Breaking release.** Read this list before upgrading from 0.2.
+**⚠️ Breaking release.** Read this list before upgrading from 0.2. The full changelog is in [CHANGELOG.md](CHANGELOG.md).
 
 Breaking changes:
 - **Python ≥ 3.11** (was ≥ 3.8)
