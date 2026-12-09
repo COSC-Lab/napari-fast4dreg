@@ -350,11 +350,36 @@ To turn warnings into errors in a script, use `warnings.simplefilter("error", na
 
 ### 0.3.0
 
+**⚠️ Breaking release.** Read this list before upgrading from 0.2.
+
 Breaking changes:
-- Python ≥ 3.11, zarr ≥ 3, torch replaces scipy / scikit-image / pyclesperanto
+- **Python ≥ 3.11** (was ≥ 3.8)
+- **zarr ≥ 3**: files written by 0.3 cannot be opened with zarr 2
 - Output is OME-Zarr 0.5 (zarr v3) with the image at array `0` in **TCZYX** order; `registered_image` in the result is still in your input axis order. `output_format="legacy"` writes the 0.2 layout (one plain array in your axis order), in zarr v3 format, which zarr 2 cannot read
 - `correct_rotation` now defaults to `False` (API and widget)
 - Temporary files live in `<name>_tmp/` instead of `tmp_data_1.zarr` / `tmp_data_2.zarr`
+
+Dependencies:
+
+| | 0.2 | 0.3 |
+|---|---|---|
+| Added | | `torch>=2.3`, `tifffile>=2025.1.10` |
+| Raised minimum | `numpy`, `zarr`, `dask` (any version) | `numpy>=1.25`, `zarr>=3.0.8`, `dask[array]>=2025.1.0` |
+| Removed | `scikit-image`, `scipy`, `tqdm` (and the optional `pyclesperanto`) | |
+| Kept | `pandas`, `matplotlib` | `pandas`, `matplotlib` |
+
+On a GPU machine, install the torch build that matches your driver first (see *GPU acceleration*).
+
+Speed and memory, compared with 0.2. Measured on a VSC Mindwell CPU node (16 cores, 64 GB RAM), best of 2 runs, XY + Z drift, and XY/ZY rotation for *deep*. 0.3 ran chunk-wise with `max_tile_mb=64`:
+
+| Dataset (T × Z × Y × X) | 0.2 time / peak RAM | 0.3 time / peak RAM |
+|---|---|---|
+| organoid example | 2.7 s / 1.8 GiB | 2.1 s / 1.8 GiB |
+| 20 × 64 × 1024 × 1024 | 12.7 s / 7.7 GiB | 10.6 s / 7.7 GiB |
+| deep: 3 × 256 × 2048 × 2048, with rotation | 194 s / 13.2 GiB | 40 s / 7.9 GiB (**4.9× faster**) |
+| wide: 3 × 6 × 16384 × 16384 | 280 s / 19.5 GiB | 41 s / 6.2 GiB (**6.8× faster**) |
+
+Because processing is chunk-wise, 0.3 also completed *deep* and *wide* inside a 4 GB Slurm memory limit, smaller than one float32 volume (peak 3.0–3.5 GiB).
 
 Unchanged: every 0.2 function, parameter (name, order) and result key still exists (`register_image`, `register_image_from_file`, `fast4dreg`, `register`, the `_fast4Dreg_functions` helpers including `translate_z_stack`); new parameters are optional keywords with defaults that keep 0.2 behaviour except where listed above.
 
