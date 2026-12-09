@@ -60,7 +60,7 @@ def register_image(
     output_chunks: Optional[Sequence[int]] = None,
     tile_shape: Optional[Sequence[int]] = None,
     max_tile_mb: Optional[float] = None,
-    memory_mode: str = "auto",
+    memory_mode: str = "chunked",
     output_format: str = "ome-zarr",
     output_name: str = "registered",
     export_data: bool = True,
@@ -72,14 +72,13 @@ def register_image(
     combined into one rigid transform per timepoint; the data is then
     resampled once, tile by tile, into an OME-Zarr store.
 
-    By default (``memory_mode="auto"``) whole volumes are processed at a time
-    when they fit in the memory still free, which is fastest. When they do
-    not, processing switches to chunk-wise: the input is read in blocks of
+    Processing is chunk-wise by default: the input is read in blocks of
     about ``max_tile_mb``, projections are built block by block, and each
     output tile is written as soon as it is done. Neither whole volumes nor
-    whole planes are then held in memory, so stacks larger than RAM work,
-    deep or wide. A whole-volume run that still runs out of memory is
-    restarted chunk-wise (with a warning).
+    whole planes are held in memory, so stacks larger than RAM work, deep or
+    wide, and all cores stay busy even with few timepoints (benchmarked
+    faster than whole volumes on every test case). ``memory_mode="whole"``
+    processes one whole volume per task instead.
 
     Parameters
     ----------
@@ -151,12 +150,14 @@ def register_image(
         ``workers x ~6 x max_tile_mb`` plus about 1.5 GiB, regardless of the
         image size. Setting it with ``memory_mode="auto"`` selects chunk-wise
         processing.
-    memory_mode : {"auto", "whole", "chunked"}, default "auto"
+    memory_mode : {"chunked", "whole", "auto"}, default "chunked"
+        ``"chunked"``: tiles of ``max_tile_mb`` (fastest in benchmarks, lowest
+        memory). ``"whole"``: one whole volume per task (needs about 5-6
+        float32 volumes of memory per worker; fails if memory runs out).
         ``"auto"``: whole volumes when one volume task fits in the free memory
-        (about 5-6 float32 volumes; on a GPU also ~3 volumes of free GPU
-        memory), else chunk-wise. ``"whole"``: always whole volumes (fastest;
-        fails if memory runs out). ``"chunked"``: always chunk-wise (lowest
-        memory). The mode used is returned as ``memory_mode``.
+        (on a GPU also ~3 volumes of free GPU memory), else chunk-wise, and a
+        chunk-wise restart if a whole-volume run runs out of memory. The mode
+        used is returned as ``memory_mode``.
     output_format : {"ome-zarr", "legacy"}, default "ome-zarr"
         ``"ome-zarr"``: ``<output_name>.zarr`` is an OME-Zarr 0.5 image (zarr
         v3, TCZYX, voxel size in the metadata; data at ``<name>.zarr/0``).

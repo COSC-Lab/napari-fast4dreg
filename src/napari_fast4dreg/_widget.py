@@ -164,14 +164,14 @@ class Fast4DRegWidget(Container):
         self.memory_mode = create_widget(
             annotation=str, label="Memory use", name="memory_mode",
             widget_type="ComboBox", options={"choices": [
-                ("Auto: whole volumes if they fit", "auto"),
-                ("Whole volumes (fastest)", "whole"),
-                ("Chunk-wise (low memory)", "chunked")]})
-        self.memory_mode.value = "auto"
+                ("Chunk-wise (fastest, low memory)", "chunked"),
+                ("Whole volumes", "whole"),
+                ("Auto: whole volumes if they fit", "auto")]})
+        self.memory_mode.value = "chunked"
         self.memory_mode.tooltip = (
-            "Auto processes whole volumes when they fit in the free memory (fastest) "
-            "and switches to chunk-wise tiles when they do not, or when a run runs "
-            "out of memory. Chunk-wise handles stacks larger than RAM.")
+            "Chunk-wise processes tiles in parallel: fastest in benchmarks and works "
+            "for stacks larger than RAM. Whole volumes process one volume per task. "
+            "Auto uses whole volumes when they fit in the free memory, else chunk-wise.")
         self.refresh_devices_btn.changed.connect(self._refresh_devices)
         self.device.changed.connect(self._on_device_changed)
 

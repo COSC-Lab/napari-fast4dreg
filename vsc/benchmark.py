@@ -38,6 +38,9 @@ mc.CASES["mid"] = {
     "shifts": [(0.07 * t, 0.9 * t, -0.6 * t) for t in range(20)],
     "gamma": [0.0] * 20,
 }
+# Smaller variants for a workstation (same drift, a quarter of the data).
+mc.CASES["deep_s"] = dict(mc.CASES["deep"], shape=(3, 128, 2048, 2048))
+mc.CASES["wide_s"] = dict(mc.CASES["wide"], shape=(3, 6, 8192, 8192))
 ORGANOID = "xtitched_organoid_timelapse_ch0_cytosol_ch1_nuclei.tif"
 
 
@@ -45,11 +48,12 @@ def _kwargs(case):
     if case == "organoid":
         return {"axis_order": "TZCYX", "ref_channel": 1, "correct_xy": True,
                 "correct_z": True, "correct_rotation": False}
-    return {"axis_order": "TZYX", "correct_xy": True, "correct_z": case != "wide",
-            "correct_rotation": case == "deep", "rotation_planes": ("zy",)}
+    return {"axis_order": "TZYX", "correct_xy": True,
+            "correct_z": not case.startswith("wide"),
+            "correct_rotation": case.startswith("deep"), "rotation_planes": ("zy",)}
 
 
-def run_one(case, data, out, device):
+def run_one(case, data, out, device, extra=None):
     """Register one case with whatever napari_fast4dreg is importable."""
     import napari_fast4dreg
     from napari_fast4dreg import register_image_from_file
@@ -66,7 +70,7 @@ def run_one(case, data, out, device):
     t0 = time.time()
     res = register_image_from_file(str(src), output_dir=str(out), device=device,
                                    progress_callback=progress, export_data=False,
-                                   **_kwargs(case))
+                                   **{**_kwargs(case), **(extra or {})})
     wall = time.time() - t0
     stages = []
     for i, (stage, t) in enumerate(marks):
@@ -76,13 +80,15 @@ def run_one(case, data, out, device):
             "peak_rss_gib": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
                                   / 2**20, 2),
             "transforms": np.asarray(res["transforms"]).tolist(),
-            "device": res.get("device"), "module": napari_fast4dreg.__file__}
+            "device": res.get("device"), "memory_mode": res.get("memory_mode"),
+            "module": napari_fast4dreg.__file__}
 
 
-def _child(repo, case, data, out, device):
+def _child(repo, case, data, out, device, extra=None):
     env = dict(os.environ, PYTHONPATH=str(Path(repo) / "src"))
     proc = subprocess.run([sys.executable, __file__, "one", "--case", case, "--data", data,
-                           "--out", str(out), "--device", device],
+                           "--out", str(out), "--device", device,
+                           "--extra", json.dumps(extra or {})],
                           stdout=subprocess.PIPE, text=True, env=env)
     lines = [ln for ln in proc.stdout.splitlines() if ln.startswith("{")]
     if proc.returncode or not lines:
@@ -106,6 +112,10 @@ def main():
     ap.add_argument("--case")
     ap.add_argument("--out")
     ap.add_argument("--repo", action="append", default=[], help="label=path")
+    ap.add_argument("--kw", action="append", default=[],
+                    help="label=JSON extra keyword arguments for that label's runs, "
+                         "e.g. whole='{\"memory_mode\": \"whole\"}'")
+    ap.add_argument("--extra", default="{}", help=argparse.SUPPRESS)
     ap.add_argument("--reps", type=int, default=2)
     ap.add_argument("--device", default=os.environ.get("FAST4DREG_TEST_DEVICE", "cpu"))
     a = ap.parse_args()
@@ -119,10 +129,11 @@ def main():
                 print(f"generated {c} in {time.time() - t:.0f} s", flush=True)
         return
     if a.step == "one":
-        print(json.dumps(run_one(a.case, a.data, a.out, a.device)))
+        print(json.dumps(run_one(a.case, a.data, a.out, a.device, json.loads(a.extra))))
         return
 
     repos = dict(r.split("=", 1) for r in a.repo)
+    extras = {k: json.loads(v) for k, v in (r.split("=", 1) for r in a.kw)}
     results = []
     for c in a.cases:
         runs = {k: [] for k in repos}
@@ -130,11 +141,12 @@ def main():
             order = list(repos) if rep % 2 == 0 else list(repos)[::-1]
             for label in order:
                 out = Path(a.data) / f"out_{label}_{c}_{rep}"
-                r = _child(repos[label], c, a.data, out, a.device)
+                r = _child(repos[label], c, a.data, out, a.device, extras.get(label))
                 shutil.rmtree(out, ignore_errors=True)
                 runs[label].append(r)
                 print(f"{c:9s} {label:4s} rep {rep}: "
-                      + (f"{r['wall_s']:7.1f} s, peak {r['peak_rss_gib']:.2f} GiB"
+                      + (f"{r['wall_s']:7.1f} s, peak {r['peak_rss_gib']:.2f} GiB, "
+                         f"{r.get('memory_mode')}"
                          if "wall_s" in r else r["error"]), flush=True)
         row = {"case": c}
         for label, rs in runs.items():

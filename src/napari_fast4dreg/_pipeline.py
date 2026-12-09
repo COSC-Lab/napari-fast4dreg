@@ -373,17 +373,18 @@ def _is_out_of_memory(exc):
 def run_registration(image, **kwargs):
     """Generator behind :func:`napari_fast4dreg.register_image` and the widget.
 
-    Yields progress events and returns the result dict. With
-    ``memory_mode="auto"`` (default) whole volumes are processed when they fit
-    in the free memory (fastest), otherwise chunk-wise. If a whole-volume run
-    still runs out of memory (a catchable MemoryError or GPU out-of-memory
-    error), it is restarted chunk-wise with a warning.
+    Yields progress events and returns the result dict. Chunk-wise by
+    default (``memory_mode="chunked"``). With ``memory_mode="auto"`` whole
+    volumes are processed when they fit in the free memory, otherwise
+    chunk-wise; if such a whole-volume run still runs out of memory (a
+    catchable MemoryError or GPU out-of-memory error), it is restarted
+    chunk-wise with a warning.
     """
     state = {}
     try:
         return (yield from _run_registration(image, _state=state, **kwargs))
     except Exception as exc:  # noqa: BLE001  (re-raised unless out of memory)
-        key = str(kwargs.get("memory_mode", "auto")).strip().lower()
+        key = str(kwargs.get("memory_mode", "chunked")).strip().lower()
         if not (_is_out_of_memory(exc) and MEMORY_MODES.get(key) == "auto"
                 and state.get("mode") == "whole"):
             raise
@@ -490,7 +491,7 @@ def _run_registration(
     output_chunks=None,
     tile_shape=None,
     max_tile_mb=None,
-    memory_mode="auto",
+    memory_mode="chunked",
     output_format="ome-zarr",
     keep_temp_files=False,
     export_data=True,

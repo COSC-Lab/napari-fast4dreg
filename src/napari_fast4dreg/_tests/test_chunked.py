@@ -286,7 +286,7 @@ def _register(img, tmp_path, name, **kw):
 
 def test_auto_uses_whole_volumes_when_they_fit(tmp_path):
     img = _drifting_stack()
-    res = _register(img, tmp_path, "auto")
+    res = _register(img, tmp_path, "auto", memory_mode="auto")
     assert res["memory_mode"] == "whole"
     shards = zarr.open_group(str(res["output_path"]), mode="r")["0"].shards
     assert all(s >= n for s, n in zip(shards[2:], img.shape[2:]))   # one shard / volume
@@ -298,7 +298,7 @@ def test_auto_goes_chunked_when_memory_is_short(tmp_path, monkeypatch):
     img = _drifting_stack()
     whole = _register(img, tmp_path, "whole", memory_mode="whole")
     monkeypatch.setattr(_pipeline, "free_memory_bytes", lambda: 4 * MiB)
-    low = _register(img, tmp_path, "low")
+    low = _register(img, tmp_path, "low", memory_mode="auto")
     assert whole["memory_mode"] == "whole" and low["memory_mode"] == "chunked"
     np.testing.assert_allclose(low["xy_drift"], whole["xy_drift"], atol=0.1)
     np.testing.assert_allclose(low["z_drift"], whole["z_drift"], atol=0.1)
@@ -309,7 +309,9 @@ def test_auto_goes_chunked_when_memory_is_short(tmp_path, monkeypatch):
 def test_explicit_modes_and_tile_budget(tmp_path):
     img = _drifting_stack()
     assert _register(img, tmp_path, "c", memory_mode="chunked")["memory_mode"] == "chunked"
-    assert _register(img, tmp_path, "t", max_tile_mb=0.25)["memory_mode"] == "chunked"
+    assert _register(img, tmp_path, "d")["memory_mode"] == "chunked"        # default
+    assert _register(img, tmp_path, "t", max_tile_mb=0.25,
+                     memory_mode="auto")["memory_mode"] == "chunked"
     assert _register(img, tmp_path, "w", memory_mode="whole",
                      max_tile_mb=0.25)["memory_mode"] == "whole"
     with pytest.raises(ValueError, match="Unknown memory_mode"):
@@ -331,7 +333,7 @@ def test_out_of_memory_in_whole_mode_restarts_chunked(tmp_path, monkeypatch):
     monkeypatch.setattr(_pipeline, "resample_volume", failing_once)
     img = _drifting_stack()
     with pytest.warns(Fast4DRegWarning, match="ran out of memory"):
-        res = _register(img, tmp_path, "oom")
+        res = _register(img, tmp_path, "oom", memory_mode="auto")
     assert res["memory_mode"] == "chunked"
     assert any("restarted chunk-wise" in n for n in res["notes"])
     assert np.isfinite(np.asarray(res["registered_image"])).all()
