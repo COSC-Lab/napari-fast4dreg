@@ -135,15 +135,15 @@ set_device("cuda:0")
      - Multiple channels: `0,3,5` or `0 3 5` (comma or space-separated, sums channels)
      - Example: For a nuclear signal in channel 1, enter `1`
    
-   - **Normalize Channels**: Enable this when using multiple reference channels with different intensity ranges
+   - **Balance brightness of reference channels**: Enable this when using multiple reference channels with different intensity ranges (each is scaled to 0–1 before summing)
    
-   - **Projection Type**: Choose how Z-stacks are projected for drift detection:
-     - `Average` - Mean intensity projection (default)
-     - `Max` - Maximum intensity projection
-     - `Median` - Median intensity projection
-     - `Min` - Minimum intensity projection
+   - **Projection for drift**: drift is measured on 2D projections of each 3D stack (top view for X/Y, side view for Z); this sets how the stack is flattened:
+     - `Average` - mean intensity (default, robust)
+     - `Max` - maximum intensity (sparse bright objects)
+     - `Median` - median intensity (noisy data, slower)
+     - `Min` - minimum intensity
    
-   - **Axis Order**: Specify your image's axis order as a string, one letter per dimension:
+   - **Axis order (T, C, Z, Y, X)**: one letter per image dimension, in napari's order (T = time, C = channel, Z = depth, Y/X = image plane):
      - `CTZYX` - Channels, Time, Z, Y, X (default, 5D)
      - `TZCYX` - ImageJ hyperstack order
      - `TZYX` - Time, Z, Y, X (4D, single channel)
@@ -153,24 +153,28 @@ set_device("cuda:0")
      - `TYX` - 2D time-lapse (no Z: Z drift correction and ZX/ZY rotation are skipped with a message)
      - Any other combination works! Missing dimensions (C, T, Z) are automatically added as singletons
    
-   - **Reference Mode**: Choose drift correction strategy:
-     - `Relative` - Frame-to-frame comparison (cumulative drift, default)
-     - `First Frame` - Compare all frames to the first frame (absolute drift)
+   - **Compare each frame with**:
+     - *Previous frame (drift adds up)* - frame-to-frame comparison, best when the sample changes over time (default; API: `reference_mode="relative"`)
+     - *First frame* - every frame against frame 0, no accumulation; best when the sample looks the same throughout (API: `"first_frame"`)
    
-   - **Voxel size (z, y, x)**: Physical voxel size, prefilled from the layer scale. Set it for anisotropic data before using ZX/ZY rotation.
+   - **Voxel size: z-step, pixel y, pixel x**: physical size of one voxel, same unit for all three (e.g. µm), e.g. `2, 0.5, 0.5`; prefilled from the layer scale. Only needed for tilt (ZX/ZY) rotation when the z-step differs from the pixel size.
 
    - **Output Directory**: Specify where to save results and temporary files
    
-   - **Multichannel Registration Mode**: Enable for channel-specific registration
+   - **Align channels instead of timepoints**: for channels that are offset from each other (e.g. two cameras): the channels are aligned to the reference channel instead of the timepoints to each other
    
    - **Corrections**: Select which corrections to apply:
      - ☑ **XY Drift Correction** - Lateral drift
      - ☑ **Z Drift Correction** - Axial drift  
-     - ☐ **Rotation Correction** - off by default; tick the planes (XY, ZX, ZY) to correct. ZX/ZY are skipped for stacks with fewer z-planes than *Min z-planes* (default 16), and angles above *Max rotation per step* are rejected
-     - ☑ **Crop Output** - Remove invalid regions after correction
-     - ☑ **Export CSV & Plots** - Save drift data and generate visualizations
+     - ☐ **Rotation Correction** - off by default; tick the planes to correct: *XY* (turning in the image plane), *ZX* / *ZY* (tilt). Tilt is skipped for stacks with fewer z-slices than *Min z-slices for tilt* (default 16), and angles above *Max rotation between frames* are rejected
+     - ☐ **Crop Output** - cut away the empty borders the correction shifts in
+     - ☑ **Export drift table and plot** - save the drift per frame (CSV), transforms (JSON) and a plot (PNG)
 
-   - **Compute device**: *Auto* or a specific GPU/CPU (use *Refresh devices* after plugging in an eGPU)
+   - **Compute device (GPU / CPU)**: *Auto* or a specific GPU/CPU (use *Refresh devices* after plugging in an eGPU)
+
+   - **Processing**: *In tiles* (default; fastest, works for data larger than memory), *Whole 3D stacks*, or *Auto* (whole stacks if they fit in memory)
+
+   Hover over any entry for an explanation.
 
 4. **Check the status line**: before you run, it already tells you what is wrong or will be skipped for the selected layer, e.g. *"Cannot run: Invalid axis order 'TZYX' for this image: the image has 3 dimensions…"* or *"Note: Z drift correction skipped: the data has no Z axis (axis order 'TYX')…"*. Hover over it for the full text.
 
@@ -184,7 +188,7 @@ set_device("cuda:0")
 
 Use multiple channels for more robust drift detection:
 - Enter channels as comma-separated values: `0,2,4`
-- Enable "Normalize Channels" if channels have greatly different brightness ranges.
+- Enable "Balance brightness of reference channels" if channels have greatly different brightness ranges.
 - The plugin will sum (or normalize+sum) the specified channels before drift detection
 
 #### Progress Tracking
@@ -302,7 +306,7 @@ Written to the output directory (`<name>` is `registered` for the API, `<layer>_
 ## Performance Tips
 
 - **Disk**: the input is staged once and the output written once; use a fast local or parallel filesystem (SSD/NVMe, or GPFS scratch on HPC) for the output directory.
-- **Memory** (`memory_mode`, widget: *Memory use*): processing is chunk-wise by default. The input is read in blocks of about `max_tile_mb` (default 512 MiB, lowered automatically, down to 32 MiB, when the free memory cannot hold two such tasks at once), projections are built block by block, and each output tile is written as soon as it is done. No step holds a whole volume or a whole plane, so stacks larger than RAM work, deep or wide, at roughly `workers × ~6 × max_tile_mb` plus about 1.5 GiB. It is also the fastest mode: tiles keep all cores busy even with few timepoints (on a 16-core node, 3–7× faster than whole volumes for stacks of 3 × 4–6 GiB, equal for small stacks). `memory_mode="whole"` processes one whole volume per task; `"auto"` uses whole volumes when they fit in the free memory and restarts chunk-wise after an out-of-memory error. The mode used is in the status line and in `result["memory_mode"]`.
+- **Memory** (`memory_mode`, widget: *Processing*): processing is chunk-wise by default. The input is read in blocks of about `max_tile_mb` (default 512 MiB, lowered automatically, down to 32 MiB, when the free memory cannot hold two such tasks at once), projections are built block by block, and each output tile is written as soon as it is done. No step holds a whole volume or a whole plane, so stacks larger than RAM work, deep or wide, at roughly `workers × ~6 × max_tile_mb` plus about 1.5 GiB. It is also the fastest mode: tiles keep all cores busy even with few timepoints (on a 16-core node, 3–7× faster than whole volumes for stacks of 3 × 4–6 GiB, equal for small stacks). `memory_mode="whole"` processes one whole volume per task; `"auto"` uses whole volumes when they fit in the free memory and restarts chunk-wise after an out-of-memory error. The mode used is in the status line and in `result["memory_mode"]`.
 - **Large planes**: when a projection is bigger than one tile, drift is measured coarse to fine (a ≤ 2048 px preview, then a few full-resolution patches), so it is never loaded whole.
 - **Input chunks**: uncompressed TIFF and `.npy` are memory-mapped, so any region is read directly. Other inputs are read in their own chunks; if those are very large (e.g. one 16k × 16k compressed TIFF page), each is read whole once and a warning says so.
 - **Multi-channel reference**: Enable normalization when channels have vastly different intensities

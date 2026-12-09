@@ -72,85 +72,135 @@ class Fast4DRegWidget(Container):
     """Fast4DReg registration widget."""
 
     def __init__(self, napari_viewer: napari.Viewer = None):
-        super().__init__(labels=False)
+        super().__init__(labels=True)
         self.viewer = napari_viewer
 
         self.image_layer = create_widget(
             annotation=napari.layers.Image, label="Image Layer", name="image_layer")
+        self.image_layer.tooltip = "The image (time-lapse stack) to register"
 
         self.axes = create_widget(
-            annotation=str, label="Axis Order", name="axes", value="CTZYX")
-        self.axes.tooltip = "Axis order of the layer data, e.g. CTZYX, TZCYX (ImageJ), TZYX, ZYX"
+            annotation=str, label="Axis order (T, C, Z, Y, X)", name="axes", value="CTZYX")
+        self.axes.tooltip = (
+            "One letter per image dimension, in the order napari shows them: "
+            "T = time, C = channel, Z = depth (slices), Y, X = image plane. "
+            "Examples: TZCYX (ImageJ hyperstack), CTZYX, TZYX (one channel), "
+            "TYX (2D time-lapse).")
 
         self.voxel_size = create_widget(
-            annotation=str, label="Voxel size (z, y, x)", name="voxel_size", value="1, 1, 1")
+            annotation=str, label="Voxel size: z-step, pixel y, pixel x", name="voxel_size",
+            value="1, 1, 1")
         self.voxel_size.tooltip = (
-            "Physical voxel size, filled from the layer scale. Needed for correct "
-            "ZX/ZY rotation of anisotropic data; written to the OME-Zarr output.")
+            "Physical size of one voxel, same unit for all three (e.g. µm): the "
+            "distance between z-slices, then the pixel height and width, e.g. "
+            "'2, 0.5, 0.5'. Filled in from the layer scale when available. Only "
+            "needed for correct tilt (ZX/ZY) rotation when the z-step differs from "
+            "the pixel size; XY and Z drift correction work without it. Also saved "
+            "in the output file.")
 
         self.ref_channel = create_widget(
             annotation=str, label="Reference Channel(s)", name="ref_channel", value="0")
-        self.ref_channel.tooltip = "Channel(s) used to measure drift: 0, '0,1' or '0 1' (summed)"
+        self.ref_channel.tooltip = (
+            "Channel(s) used to measure the drift, counted from 0; all channels are "
+            "corrected. Pick a channel with stable, structured signal (e.g. nuclei). "
+            "Several channels: '0,1' (they are summed).")
 
         self.normalize_channels = create_widget(
-            annotation=bool, label="Normalize Channels (for multi-channel ref)",
+            annotation=bool, label="Balance brightness of reference channels",
             name="normalize_channels", value=False)
-        self.normalize_channels.tooltip = "Scale each reference channel to 0-1 before summing"
+        self.normalize_channels.tooltip = (
+            "Only with several reference channels: scale each to 0-1 before summing, "
+            "so a bright channel does not dominate a dim one.")
 
         self.projection_type = create_widget(
-            annotation=str, label="Projection Type", name="projection_type",
-            widget_type="ComboBox", options={"choices": ["Average", "Max", "Median", "Min"]})
+            annotation=str, label="Projection for drift", name="projection_type",
+            widget_type="ComboBox", options={"choices": [
+                ("Average (default, robust)", "Average"),
+                ("Max (sparse bright objects)", "Max"),
+                ("Median (noisy data, slower)", "Median"),
+                ("Min", "Min")]})
         self.projection_type.value = "Average"
-        self.projection_type.tooltip = "Projection used for drift estimation"
+        self.projection_type.tooltip = (
+            "Drift is measured on 2D projections of each 3D stack (top view for X/Y, "
+            "side view for Z). This sets how the stack is flattened. Average suits "
+            "most data; Max helps for sparse bright spots; Median resists noise.")
 
         self.reference_mode = create_widget(
-            annotation=str, label="Reference Mode", name="reference_mode",
-            widget_type="ComboBox", options={"choices": ["Relative", "First Frame"]})
+            annotation=str, label="Compare each frame with", name="reference_mode",
+            widget_type="ComboBox", options={"choices": [
+                ("Previous frame (drift adds up)", "Relative"),
+                ("First frame", "First Frame")]})
         self.reference_mode.value = "Relative"
         self.reference_mode.tooltip = (
-            "Relative: consecutive frames, accumulated. First Frame: every frame vs frame 0")
+            "What each frame is compared with. Previous frame: best when the sample "
+            "changes over time; small errors add up over long series. First frame: "
+            "no accumulation; best when the sample looks the same throughout.")
 
         self.output_path = create_widget(
             annotation=str, label="Output Directory", name="output_path",
             value=_DEFAULT_OUTPUT_PATH)
-        self.output_path.tooltip = "Registered OME-Zarr, drift table (CSV), transforms (JSON) and plot"
+        self.output_path.tooltip = (
+            "Folder for the registered image (<layer>_registered.zarr, OME-Zarr) and, "
+            "if exported, the drift table (CSV), transforms (JSON) and drift plot. "
+            "Files of the same name are overwritten.")
 
         self.multichannel_mode = create_widget(
-            annotation=bool, label="Multichannel Registration Mode",
+            annotation=bool, label="Align channels instead of timepoints",
             name="multichannel_mode", value=False)
         self.multichannel_mode.tooltip = (
-            "Swap channels and time: register the channels to each other instead of "
-            "the timepoints")
+            "For channels that are offset from each other (e.g. two cameras): treats "
+            "the channels as the frames to align and aligns them to the reference "
+            "channel. Leave off for normal time-lapse registration.")
 
         self.correct_xy = create_widget(
             annotation=bool, label="XY Drift Correction", name="correct_xy", value=True)
+        self.correct_xy.tooltip = "Correct sideways drift (in the image plane)"
         self.correct_z = create_widget(
             annotation=bool, label="Z Drift Correction", name="correct_z", value=True)
+        self.correct_z.tooltip = "Correct focus drift (along the z-axis); needs a Z axis"
 
         self.correct_rotation = create_widget(
             annotation=bool, label="Rotation Correction", name="correct_rotation", value=False)
         self.correct_rotation.tooltip = (
-            "Estimate and correct rotation in the planes ticked below. ZX/ZY are "
-            "skipped for stacks with fewer z-planes than 'Min z-planes'.")
+            "Also correct rotation of the sample, in the planes ticked below. Slower; "
+            "only use it if the sample visibly rotates.")
         self.rotate_xy = create_widget(
-            annotation=bool, label="  rotate in XY", name="rotate_xy", value=True)
+            annotation=bool, label="  XY: turning in the image plane", name="rotate_xy",
+            value=True)
+        self.rotate_xy.tooltip = "Rotation around the optical (z) axis"
         self.rotate_zx = create_widget(
-            annotation=bool, label="  rotate in ZX", name="rotate_zx", value=True)
+            annotation=bool, label="  ZX: tilt left/right", name="rotate_zx", value=True)
+        self.rotate_zx.tooltip = (
+            "Tilt around the y-axis. Needs at least 'Min z-slices for tilt' slices and "
+            "a correct voxel size.")
         self.rotate_zy = create_widget(
-            annotation=bool, label="  rotate in ZY", name="rotate_zy", value=True)
+            annotation=bool, label="  ZY: tilt forward/back", name="rotate_zy", value=True)
+        self.rotate_zy.tooltip = (
+            "Tilt around the x-axis. Needs at least 'Min z-slices for tilt' slices and "
+            "a correct voxel size.")
         self.max_rotation = create_widget(
-            annotation=float, label="Max rotation per step (deg)", name="max_rotation",
+            annotation=float, label="Max rotation between frames (°)", name="max_rotation",
             value=10.0, options={"min": 0.1, "max": 90.0, "step": 0.5})
-        self.max_rotation.tooltip = "Larger angle estimates are rejected (set to 0) with a warning"
+        self.max_rotation.tooltip = (
+            "Angle estimates larger than this are treated as errors: ignored (set to "
+            "0) with a warning.")
         self.min_axial_planes = create_widget(
-            annotation=int, label="Min z-planes for ZX/ZY rotation",
+            annotation=int, label="Min z-slices for tilt (ZX/ZY)",
             name="min_axial_planes", value=16, options={"min": 2, "max": 4096})
+        self.min_axial_planes.tooltip = (
+            "Tilt cannot be measured reliably on thin stacks; ZX/ZY rotation is skipped "
+            "(with a message) for stacks with fewer z-slices.")
 
         self.crop_output = create_widget(
             annotation=bool, label="Crop Output", name="crop_output", value=False)
-        self.crop_output.tooltip = "Crop to the region that contains data in every timepoint"
+        self.crop_output.tooltip = (
+            "Cut away the empty borders that the correction shifts in: keep only the "
+            "region with data in every timepoint.")
         self.export_data = create_widget(
-            annotation=bool, label="Export CSV & Plots", name="export_data", value=True)
+            annotation=bool, label="Export drift table and plot", name="export_data", value=True)
+        self.export_data.tooltip = (
+            "Also save the measured drift per frame (CSV), the transforms (JSON) and "
+            "a drift plot (PNG) to the output folder.")
 
         self.device = create_widget(
             annotation=str, label="Compute device (GPU / CPU)", name="device",
@@ -161,17 +211,19 @@ class Fast4DRegWidget(Container):
             "GPU, then the CPU. Choose a specific GPU, or CPU to keep the GPU free.")
         self.device_info = Label(value="")
         self.refresh_devices_btn = PushButton(text="Refresh devices")
+        self.refresh_devices_btn.tooltip = "Search again for GPUs (e.g. after a driver update)"
         self.memory_mode = create_widget(
-            annotation=str, label="Memory use", name="memory_mode",
+            annotation=str, label="Processing", name="memory_mode",
             widget_type="ComboBox", options={"choices": [
-                ("Chunk-wise (fastest, low memory)", "chunked"),
-                ("Whole volumes", "whole"),
-                ("Auto: whole volumes if they fit", "auto")]})
+                ("In tiles (fastest, low memory)", "chunked"),
+                ("Whole 3D stacks", "whole"),
+                ("Auto: whole stacks if they fit in memory", "auto")]})
         self.memory_mode.value = "chunked"
         self.memory_mode.tooltip = (
-            "Chunk-wise processes tiles in parallel: fastest in benchmarks and works "
-            "for stacks larger than RAM. Whole volumes process one volume per task. "
-            "Auto uses whole volumes when they fit in the free memory, else chunk-wise.")
+            "In tiles: the data is processed in small blocks in parallel; fastest, and "
+            "works for data larger than the computer's memory (recommended). Whole 3D "
+            "stacks: one complete stack per step; needs several times the stack size "
+            "in memory. Auto: whole stacks when they fit, otherwise tiles.")
         self.refresh_devices_btn.changed.connect(self._refresh_devices)
         self.device.changed.connect(self._on_device_changed)
 
