@@ -13,7 +13,21 @@ All jobs write to `$VSC_SCRATCH_GPFS1/fast4dreg_validation/<kind>_<jobid>/`:
 `pytest.log`, `junit.xml`, `summary.json` (recovered vs. true parameters,
 correlations, confidences) and `commit.txt`.
 
-## One-time setup (on an interactive node)
+## Everything as jobs (simplest)
+
+```bash
+cd /path/to/napari-fast4dreg          # this repository, e.g. under $VSC_DATA
+S=$(sbatch --parsable --account=<acct> vsc/setup_envs.sbatch | cut -d';' -f1)
+for j in cpu gpu baseline; do
+    sbatch --dependency=afterok:$S --account=<acct> vsc/validate_$j.sbatch
+done
+```
+
+`setup_envs.sbatch` builds both environments on the free `interactive`
+partition (micromamba from `$VSC_DATA/software/micromamba`), and the three
+validation jobs start once it succeeds.
+
+## One-time setup by hand (on an interactive node)
 
 ```bash
 srun --clusters=mindwell --partition=interactive --account=<your-credit-account> \
