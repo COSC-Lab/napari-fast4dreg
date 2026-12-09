@@ -38,8 +38,8 @@ from ._device import (
     available_cpus,
     available_memory_bytes,
     default_num_workers,
+    device_for_run,
     probe,
-    resolve_device,
 )
 from ._estimate import estimate_rotation, estimate_series, phase_correlation
 from ._io import (
@@ -249,7 +249,7 @@ def run_registration(
     num_workers=None,
     max_rotation_deg=10.0,
     min_axial_planes=16,
-    min_rotation_confidence=6.0,
+    min_rotation_confidence=3.0,
     proxy_voxels=4_000_000,
     output_chunks=None,
     tile_shape=None,
@@ -320,7 +320,7 @@ def run_registration(
         note(message)
     axial = [p for p in rot_planes if p in ("zx", "zy")]
 
-    dev = resolve_device(device)
+    dev = device_for_run(device)
     caps = probe(dev.id)
     est = _EstimationDevice(dev.torch_device if caps.fft else torch.device("cpu"), note)
     workers = int(num_workers or default_num_workers())

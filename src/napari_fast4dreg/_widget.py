@@ -245,7 +245,7 @@ class Fast4DRegWidget(Container):
             correct_rotation=params["correct_rotation"],
             max_rotation_deg=params["max_rotation_deg"],
             min_axial_planes=params["min_axial_planes"],
-            min_rotation_confidence=6.0, num_workers=None, output_chunks=None,
+            min_rotation_confidence=3.0, num_workers=None, output_chunks=None,
             tile_shape=None)
         check_dtype(data.dtype)
         ctzyx, _, _ = convert_to_ctzyx(data, params["axis_order"])

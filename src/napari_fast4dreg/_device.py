@@ -191,11 +191,19 @@ def probe(device_id: str) -> Capabilities:
 # ---------------------------------------------------------------------------
 
 _ACTIVE: DeviceInfo | None = None
+_USER_SELECTED = False          # True once set_device() was called
 _ACTIVE_LOCK = threading.Lock()
 
 
+def _is_auto(spec: str | None) -> bool:
+    return not spec or str(spec).strip().lower().startswith("auto")
+
+
 def _normalise_spec(spec: str | None) -> str:
-    spec = (spec or os.environ.get(ENV_VAR) or "auto").strip().lower()
+    """"auto"/None defer to $FAST4DREG_DEVICE; anything else is explicit."""
+    if _is_auto(spec):
+        spec = os.environ.get(ENV_VAR, "").strip() or "auto"
+    spec = str(spec).strip().lower()
     if spec.startswith("auto"):
         return "auto"
     return spec
@@ -223,6 +231,7 @@ def resolve_device(spec: str | None = None,
     "cpu"), or a family name ("cuda", "gpu") meaning the best device of that
     family. ``None`` reads ``$FAST4DREG_DEVICE`` and falls back to "auto".
     """
+    from_env = _is_auto(spec) and bool(os.environ.get(ENV_VAR, "").strip())
     spec = _normalise_spec(spec)
     devices = auto_order(list(devices) if devices is not None else list_devices())
     if not any(d.is_cpu for d in devices):
@@ -239,8 +248,9 @@ def resolve_device(spec: str | None = None,
             wanted = [d for d in devices if d.id.split(":")[0] == spec]
         if not wanted:
             available = ", ".join(d.id for d in devices)
+            source = f" (from ${ENV_VAR})" if from_env else ""
             raise ValueError(
-                f"Device {spec!r} is not available on this computer. Available: "
+                f"Device {spec!r}{source} is not available on this computer. Available: "
                 f"{available}. {_install_hint(spec)}Use device='auto' to pick the "
                 "best available device.")
         candidates = wanted + [d for d in devices if d not in wanted]
@@ -261,12 +271,26 @@ def resolve_device(spec: str | None = None,
 
 
 def set_device(spec: str | None = "auto") -> DeviceInfo:
-    """Select the device used by registration and return it."""
-    global _ACTIVE
+    """Select the device used by later registrations (``device="auto"``)."""
+    global _ACTIVE, _USER_SELECTED
     dev = resolve_device(spec)
     with _ACTIVE_LOCK:
         _ACTIVE = dev
+        _USER_SELECTED = True
     return dev
+
+
+def device_for_run(spec: str | None = "auto") -> DeviceInfo:
+    """Device for one registration run.
+
+    Precedence: an explicit ``spec`` ("cuda:1", "cpu", ...) > the device
+    chosen with :func:`set_device` > ``$FAST4DREG_DEVICE`` > automatic.
+    """
+    if _is_auto(spec):
+        with _ACTIVE_LOCK:
+            if _USER_SELECTED and _ACTIVE is not None:
+                return _ACTIVE
+    return resolve_device(spec)
 
 
 def get_device() -> DeviceInfo:

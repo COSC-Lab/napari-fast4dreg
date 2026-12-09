@@ -110,12 +110,12 @@ Keyword-only (new in 0.3):
 |-----------|------|---------|-------------|
 | `voxel_size` | (z, y, x) or "z,y,x" | None (isotropic 1) | Physical voxel size; needed for correct ZX/ZY rotation of anisotropic data. `register_image_from_file` reads it from OME/ImageJ TIFF and OME-Zarr metadata |
 | `unit` | str | None | Unit of `voxel_size` for the OME-Zarr metadata, e.g. "micrometer" |
-| `device` | str | "auto" | "auto", "cuda:N", "mps", "xpu:N", "cpu" (also `$FAST4DREG_DEVICE`) |
+| `device` | str | "auto" | "auto", "cuda:N", "mps", "xpu:N", "cpu". "auto" uses `set_device()`'s choice, else `$FAST4DREG_DEVICE`, else the best device |
 | `num_workers` | int | Slurm CPUs / all cores | Parallel dask workers (capped by available memory) |
 | `rotation_planes` | tuple | ("xy", "zx", "zy") | Planes corrected when `correct_rotation=True` |
 | `max_rotation_deg` | float | 10 | Reject (set to 0, warn) larger per-step angles |
 | `min_axial_planes` | int | 16 | Skip ZX/ZY rotation for stacks with fewer z-planes |
-| `min_rotation_confidence` | float | 6 | Reject rotation estimates with a weaker correlation peak (z-score) |
+| `min_rotation_confidence` | float | 3 | Reject rotation estimates with a weaker correlation peak (z-score; unrelated images score about 2, real rotations 4 and up) |
 | `output_chunks` | (z, y, x) | (≤32, ≤256, ≤256) | Chunk shape inside the output shards |
 | `output_name` | str | "registered" | Base name of the output files |
 | `export_data` | bool | True | Write drift CSV, transforms JSON and plot |
@@ -522,7 +522,7 @@ Auto priority:
 2. **Apple MPS / Intel XPU**
 3. **CPU**
 
-Every device runs a quick self-test before use. If FFTs fail on a device, estimation runs on the CPU; if 3D `grid_sample` is missing (historically on MPS), resampling uses a portable gather-based kernel; if the device fails entirely, the next one is used with a warning. `FAST4DREG_DEVICE=cpu` (environment variable) overrides "auto", e.g. on shared machines. `FAST4DREG_GPU_CONCURRENCY` (default 2) limits concurrent GPU tasks.
+Every device runs a quick self-test before use. If FFTs fail on a device, estimation runs on the CPU; if 3D `grid_sample` is missing (historically on MPS), resampling uses a portable gather-based kernel; if the device fails entirely, the next one is used with a warning. Precedence: an explicit `device=` argument (or a specific choice in the widget dropdown) > `set_device(...)` > the `FAST4DREG_DEVICE` environment variable (e.g. `FAST4DREG_DEVICE=cpu` on shared machines) > automatic selection. `FAST4DREG_GPU_CONCURRENCY` (default 2) limits concurrent GPU tasks.
 
 `set_gpu_acceleration(True/False)` and `get_gpu_info()` still work: they map to `set_device("auto"/"cpu")` and the active device label.
 

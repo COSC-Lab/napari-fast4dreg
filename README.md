@@ -109,7 +109,7 @@ napari-fast4dreg requires Python ≥ 3.11 and uses [PyTorch](https://pytorch.org
 
 Install torch first, then `pip install napari-fast4dreg`.
 
-Device selection (`device="auto"`): NVIDIA/AMD first (the GPU with the most free memory), then Apple MPS / Intel XPU, then CPU. Each device runs a quick self-test; operations a device lacks fall back to CPU (estimation) or to a portable kernel (resampling). Override with `device="cuda:1"` (API), the **Compute device** dropdown (widget), or the `FAST4DREG_DEVICE` environment variable.
+Device selection (`device="auto"`): NVIDIA/AMD first (the GPU with the most free memory), then Apple MPS / Intel XPU, then CPU. Each device runs a quick self-test; operations a device lacks fall back to CPU (estimation) or to a portable kernel (resampling). Override with `device="cuda:1"` (API), the **Compute device** dropdown (widget), `set_device("cuda:1")` (default for later runs), or the `FAST4DREG_DEVICE` environment variable; they take precedence in that order.
 
 ```python
 from napari_fast4dreg import list_devices, set_device

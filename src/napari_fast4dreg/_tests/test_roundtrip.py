@@ -90,7 +90,9 @@ def test_translation_roundtrip(tmp_path, record, mode, shift):
         dropped_kwargs=result["_dropped"],
     )
     assert err_xy < 0.15, f"XY drift off by {err_xy:.3f} px"
-    assert err_z < 0.15, f"Z drift off by {err_z:.3f} px"
+    # Z has only 40 planes: the Tukey window biases each sub-pixel step by up
+    # to ~0.1 px towards 0, and relative mode accumulates two steps.
+    assert err_z < 0.25, f"Z drift off by {err_z:.3f} px"
     assert min(corr_after) > 0.99
 
 

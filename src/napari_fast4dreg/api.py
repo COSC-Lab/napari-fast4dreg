@@ -56,7 +56,7 @@ def register_image(
     rotation_planes: Sequence[str] = ("xy", "zx", "zy"),
     max_rotation_deg: float = 10.0,
     min_axial_planes: int = 16,
-    min_rotation_confidence: float = 6.0,
+    min_rotation_confidence: float = 3.0,
     output_chunks: Optional[Sequence[int]] = None,
     output_name: str = "registered",
     export_data: bool = True,
@@ -110,7 +110,8 @@ def register_image(
     device : str, default "auto"
         "auto" (NVIDIA/AMD GPU, then Apple MPS / Intel XPU, then CPU), or a
         torch device such as "cuda:1", "mps", "xpu:0", "cpu".
-        ``$FAST4DREG_DEVICE`` overrides "auto".
+        "auto" uses, in order: the device chosen with ``set_device()``, the
+        ``$FAST4DREG_DEVICE`` environment variable, the best available device.
     num_workers : int, optional
         Parallel dask workers (default: Slurm CPUs or all cores).
     rotation_planes : sequence of {"xy", "zx", "zy"}
@@ -121,7 +122,7 @@ def register_image(
     min_axial_planes : int, default 16
         ZX/ZY rotation is skipped (with a warning) for stacks with fewer
         z-planes: they cannot be measured or applied reliably.
-    min_rotation_confidence : float, default 6
+    min_rotation_confidence : float, default 3
         Minimum correlation-peak z-score for a rotation estimate.
     output_chunks : (z, y, x), optional
         Chunk shape inside the output shards.

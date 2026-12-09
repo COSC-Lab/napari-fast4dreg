@@ -172,15 +172,22 @@ def estimate_rotation(ref, mov, *, spacing=(1.0, 1.0), device="cpu",
     Fourier-Mellin (rotation part): the magnitude spectrum is translation
     invariant and rotates with the image, so the angle is a shift along the
     angle axis of its polar resampling. Uses the whole (rectangular)
-    projection after resampling it to square pixels. The magnitude spectrum
+    projection after resampling it to square pixels; only frequencies the
+    coarser axis actually resolved are compared. The magnitude spectrum
     has 180 degree symmetry, so the result is in [-90, 90).
     Returns ``(theta_deg, confidence)``.
     """
     with torch.no_grad():
         r = _as_tensor(ref, device)
         m = _as_tensor(mov, device)
-        r, _ = resize_isotropic(r, spacing, max_size)
+        r, new_spacing = resize_isotropic(r, spacing, max_size)
         m, _ = resize_isotropic(m, spacing, max_size)
+        # Above the coarse axis' original Nyquist the resized spectrum holds only
+        # interpolation artefacts, which are tied to the pixel grid and do not
+        # rotate; they would pull the estimate towards 0.
+        nyquist = 0.5 * max(new_spacing) / max(float(spacing[0]), float(spacing[1]))
+        rmax = min(rmax, 0.9 * nyquist)
+        rmin = min(rmin, 0.5 * rmax)
         win = tukey_window(r.shape, window_alpha, r.device)
         pr = _polar_log_spectrum((r - r.mean()) * win, n_angles, n_radii, rmin, rmax)
         pm = _polar_log_spectrum((m - m.mean()) * win, n_angles, n_radii, rmin, rmax)
