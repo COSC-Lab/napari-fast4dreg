@@ -17,6 +17,7 @@ import torch.nn.functional as F
 
 __all__ = [
     "phase_correlation",
+    "coarse_to_fine_shift",
     "estimate_rotation",
     "resize_isotropic",
     "estimate_series",
@@ -196,6 +197,93 @@ def estimate_rotation(ref, mov, *, spacing=(1.0, 1.0), device="cpu",
     theta = -float(shift[0]) * 180.0 / n_angles
     theta = (theta + 90.0) % 180.0 - 90.0
     return theta, conf
+
+
+# ---------------------------------------------------------------------------
+# Translation of images too large to hold whole (coarse to fine)
+# ---------------------------------------------------------------------------
+
+def _weighted_median(values, weights):
+    order = np.argsort(values)
+    v, w = np.asarray(values)[order], np.asarray(weights, float)[order]
+    if not np.any(w > 0):
+        return float(np.median(v))
+    cum = np.cumsum(w)
+    return float(v[np.searchsorted(cum, 0.5 * cum[-1])])
+
+
+def _patch_candidates(lo, hi, psize, max_per_axis=16):
+    axes = []
+    for a, b, p in zip(lo, hi, psize):
+        n = min(max_per_axis, max(1, int(math.ceil((b - a) / max(1, p // 2))) + 1))
+        axes.append(np.unique(np.linspace(a, b, n).round().astype(int)))
+    grids = np.meshgrid(*axes, indexing="ij")
+    return np.stack([g.ravel() for g in grids], axis=1)
+
+
+def coarse_to_fine_shift(prev_ref, prev_mov, factors, read_ref, read_mov, full_shape, *,
+                         device="cpu", patch: int = 512, n_patches: int = 4,
+                         upsample_factor: int = 20):
+    """Content shift of ``mov`` vs ``ref`` without loading either whole.
+
+    1. Coarse: phase correlation of the block-mean previews (``factors`` per
+       axis), scaled to full resolution.
+    2. Fine: phase correlation on up to ``n_patches`` full-resolution patches
+       (``patch`` px per axis, or the whole axis if shorter), read with
+       ``read_ref(slices)`` / ``read_mov(slices)``. The moving patch is taken
+       at the coarse offset, so each patch measures only the residual. The
+       patches with the most structure (preview variance) are used.
+
+    Returns ``(shift, confidence)`` in full-resolution pixels; the confidence
+    is the median patch confidence (the coarse one if no patch was usable).
+    """
+    factors = np.asarray(factors, float)
+    shape = np.asarray(full_shape, int)
+    s_prev, conf = phase_correlation(prev_ref, prev_mov, device=device,
+                                     upsample_factor=upsample_factor)
+    coarse = np.asarray(s_prev, float) * factors
+    psize = np.minimum(shape, int(patch))
+    full_axis = psize >= shape
+    # Axes shorter than a patch are read whole; their shift is measured directly.
+    k = np.where(full_axis, 0, np.round(coarse)).astype(int)
+    lo = np.maximum(0, -k)
+    hi = shape - psize - np.maximum(0, k)
+    if np.any(hi < lo):
+        return coarse, conf
+
+    prev = np.asarray(prev_ref, np.float32)
+    scored = []
+    for p in _patch_candidates(lo, hi, psize):
+        win = tuple(slice(int(a // f), max(int(a // f) + 1, int((a + n) // f)))
+                    for a, n, f in zip(p, psize, factors))
+        part = prev[win]
+        scored.append((float(part.var()) if part.size else 0.0, p))
+    scored.sort(key=lambda x: -x[0])
+
+    chosen = []
+    for score, p in scored:
+        if len(chosen) >= n_patches or score <= 0:
+            break
+        overlap = [np.prod(np.clip(psize - np.abs(p - q), 0, None)) / np.prod(psize)
+                   for q in chosen]
+        if all(o <= 0.25 for o in overlap):
+            chosen.append(p)
+
+    res, confs = [], []
+    for p in chosen:
+        sl_ref = tuple(slice(int(a), int(a + n)) for a, n in zip(p, psize))
+        sl_mov = tuple(slice(int(a + kk), int(a + kk + n)) for a, kk, n in zip(p, k, psize))
+        r, c = phase_correlation(read_ref(sl_ref), read_mov(sl_mov), device=device,
+                                 upsample_factor=upsample_factor)
+        r = np.asarray(r, float)
+        if c > 0 and np.all(np.abs(np.where(full_axis, 0, r)) < psize / 4):
+            res.append(r)
+            confs.append(c)
+    if not res:
+        return coarse, conf
+    res = np.array(res)
+    fine = np.array([_weighted_median(res[:, ax], confs) for ax in range(res.shape[1])])
+    return k + fine, float(np.median(confs))
 
 
 # ---------------------------------------------------------------------------

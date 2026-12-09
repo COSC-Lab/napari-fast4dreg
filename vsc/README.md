@@ -27,6 +27,19 @@ done
 partition (micromamba from `$VSC_DATA/software/micromamba`), and the three
 validation jobs start once it succeeds.
 
+## Out-of-memory check
+
+`validate_memory.sbatch` registers two synthetic stacks inside a 4000 MiB
+job: a wide one (3 × 6 × 16384 × 16384) and a deep one (3 × 256 × 2048 ×
+2048, with a ZY rotation). Both are larger than the job's memory as float32.
+It records the peak RSS and the recovered drift in
+`memory_<jobid>/memory_summary.json`, and fails if the peak exceeds one
+float32 volume or the drift is off by more than 2 px.
+
+```bash
+sbatch --dependency=afterok:$S --account=<acct> vsc/validate_memory.sbatch
+```
+
 ## One-time setup by hand (on an interactive node)
 
 ```bash

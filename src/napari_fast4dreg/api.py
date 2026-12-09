@@ -58,6 +58,8 @@ def register_image(
     min_axial_planes: int = 16,
     min_rotation_confidence: float = 3.0,
     output_chunks: Optional[Sequence[int]] = None,
+    tile_shape: Optional[Sequence[int]] = None,
+    max_tile_mb: float = 64,
     output_name: str = "registered",
     export_data: bool = True,
 ) -> dict[str, Any]:
@@ -67,6 +69,11 @@ def register_image(
     All drift (translation and, optionally, rotation) is estimated first and
     combined into one rigid transform per timepoint; the data is then
     resampled once, tile by tile, into an OME-Zarr store.
+
+    Everything is processed chunk-wise: the input is read in blocks of about
+    ``max_tile_mb``, projections are built block by block, and each output
+    tile is written as soon as it is done. Neither whole volumes nor whole
+    planes are held in memory, so stacks larger than RAM work, deep or wide.
 
     Parameters
     ----------
@@ -125,7 +132,15 @@ def register_image(
     min_rotation_confidence : float, default 3
         Minimum correlation-peak z-score for a rotation estimate.
     output_chunks : (z, y, x), optional
-        Chunk shape inside the output shards.
+        Chunk shape inside the output shards (default up to 32 x 256 x 256).
+    tile_shape : (z, y, x), optional
+        Output tile = output shard: the unit that is resampled and written in
+        one go. Default: chosen from ``max_tile_mb``, close to cubic (flat
+        for thin stacks). Must be a multiple of ``output_chunks``.
+    max_tile_mb : float, default 64
+        Memory budget for one block / tile (float32). Every step works on
+        blocks of about this size, so peak memory is roughly
+        ``num_workers x a few x max_tile_mb`` regardless of the image size.
     output_name : str, default "registered"
         Base name of the output files.
     export_data : bool, default True
@@ -198,6 +213,8 @@ def register_image(
         min_axial_planes=min_axial_planes,
         min_rotation_confidence=min_rotation_confidence,
         output_chunks=output_chunks,
+        tile_shape=tile_shape,
+        max_tile_mb=max_tile_mb,
         keep_temp_files=keep_temp_files,
         export_data=export_data,
     )

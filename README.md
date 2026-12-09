@@ -289,7 +289,7 @@ See `examples_api_usage.py` for more examples of programmatic usage.
 Written to the output directory (`<name>` is `registered` for the API, `<layer>_registered` in the widget):
 
 - **`<name>.zarr/`**: the registered image as OME-Zarr 0.5 (zarr v3), array `0`, axes **t, c, z, y, x** with the voxel size in the metadata
-  - one shard per (t, c) volume, Blosc/zstd compressed
+  - sharded by output tile (default ≤ 64 MiB as float32, flat tiles for thin stacks), Blosc/zstd compressed; each tile is written once, as soon as it is resampled
   - open with `da.from_zarr("results/registered.zarr", component="0")`, napari-ome-zarr, or any OME-Zarr 0.5 reader
   - `register_image` also returns it as a dask array in your input axis order
   - the drift matrices and run parameters are stored under the `fast4dreg` attribute
@@ -301,7 +301,9 @@ Written to the output directory (`<name>` is `registered` for the API, `<layer>_
 ## Performance Tips
 
 - **Disk**: the input is staged once and the output written once; use a fast local or parallel filesystem (SSD/NVMe, or GPFS scratch on HPC) for the output directory.
-- **Memory**: each worker holds about one (z, y, x) volume; workers are limited automatically from the available (or Slurm-allocated) memory. Use `num_workers=` to override.
+- **Memory**: everything is chunk-wise. The input is read in blocks of about `max_tile_mb` (default 64 MiB), projections are built block by block, and each output tile is written as soon as it is done. No step holds a whole volume or a whole plane, so stacks larger than RAM work, whether deep (many z-planes) or wide (large tiled planes). Peak memory is roughly `num_workers × a few × max_tile_mb`; the number of workers is limited automatically from the available (or Slurm-allocated) memory. Lower `max_tile_mb` or `num_workers=` on small machines.
+- **Large planes**: when a projection is bigger than one tile, drift is measured coarse to fine (a ≤ 2048 px preview, then a few full-resolution patches), so it is never loaded whole.
+- **Input chunks**: uncompressed TIFF and `.npy` are memory-mapped, so any region is read directly. Other inputs are read in their own chunks; if those are very large (e.g. one 16k × 16k compressed TIFF page), each is read whole once and a warning says so.
 - **Multi-channel reference**: Enable normalization when channels have vastly different intensities
 - **Projection method**: Try Max projection for sparse/bright features, Median for noisy data
 - **Reference mode**: Use "First Frame" if drift is periodic or intermittent
@@ -358,6 +360,7 @@ Fixes:
 
 New:
 - One transform per timepoint, single resampling pass, seam-free tiling, sub-pixel translation
+- Fully chunk-wise, out-of-memory processing (`max_tile_mb`, `tile_shape`): bounded memory for deep and for wide stacks
 - torch backend for NVIDIA/AMD/Apple/Intel GPUs with device dropdown; `list_devices()`, `set_device()`
 - Voxel size from file metadata, `voxel_size=` parameter
 - Synthetic round-trip test suite and VSC (Slurm) validation scripts in `vsc/`

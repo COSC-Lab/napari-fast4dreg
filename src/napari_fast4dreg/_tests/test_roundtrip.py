@@ -49,6 +49,11 @@ def run_register(image, tmp_path, **kwargs):
     return result
 
 
+def _tiles(max_tile_mb):
+    """Force small blocks/tiles (chunk-wise path) when given."""
+    return {} if max_tile_mb is None else {"max_tile_mb": max_tile_mb}
+
+
 def stack(frames):
     """List of ZYX frames -> CTZYX array with C=1."""
     return np.stack(frames)[None].astype(np.float32)
@@ -62,7 +67,8 @@ def stack(frames):
 @pytest.mark.parametrize(
     "shift", [(1.0, 4.0, -9.0), (1.5, -2.25, 3.5)], ids=["integer", "subpixel"]
 )
-def test_translation_roundtrip(tmp_path, record, mode, shift):
+@pytest.mark.parametrize("max_tile_mb", [None, 0.1], ids=["default-tiles", "tiny-tiles"])
+def test_translation_roundtrip(tmp_path, record, mode, shift, max_tile_mb):
     ref = blobs((40, 96, 128), n=150, sigma=2.0, seed=1)
     shift = np.asarray(shift)
     shifts = [np.zeros(3), shift, 2 * shift]
@@ -71,7 +77,7 @@ def test_translation_roundtrip(tmp_path, record, mode, shift):
     result = run_register(
         stack(frames), tmp_path,
         correct_xy=True, correct_z=True, correct_rotation=False,
-        reference_mode=mode,
+        reference_mode=mode, **_tiles(max_tile_mb),
     )
 
     # Returned drifts are corrections (negative of the content shift), px.
@@ -103,6 +109,17 @@ def test_translation_roundtrip(tmp_path, record, mode, shift):
 @pytest.mark.parametrize("plane", ["xy", "zx", "zy"])
 @pytest.mark.parametrize("angle", [-8.0, -3.0, 3.0, 8.0])
 def test_rotation_roundtrip(tmp_path, record, plane, angle):
+    _rotation_case(tmp_path, record, plane, angle)
+
+
+@pytest.mark.parametrize("plane", ["xy", "zy"])
+def test_rotation_roundtrip_tiny_tiles(tmp_path, record, plane):
+    """Same check with every step forced through small blocks and tiles
+    (chunk-wise ingest, tile-wise re-projection and resampling)."""
+    _rotation_case(tmp_path, record, plane, 8.0, max_tile_mb=0.2)
+
+
+def _rotation_case(tmp_path, record, plane, angle, max_tile_mb=None):
     ref = blobs((96, 96, 96), n=400, sigma=2.0, seed=2)
     R = rotation_zyx(plane, angle)
     frames = [ref, apply_drift(ref, drift_matrix(ref.shape, R=R))]
@@ -110,7 +127,7 @@ def test_rotation_roundtrip(tmp_path, record, plane, angle):
     result = run_register(
         stack(frames), tmp_path,
         correct_xy=True, correct_z=True, correct_rotation=True,
-        max_rotation_deg=15.0, min_axial_planes=16,
+        max_rotation_deg=15.0, min_axial_planes=16, **_tiles(max_tile_mb),
     )
 
     est = {p: float(result[k][1]) for p, k in ROT_KEYS.items()}

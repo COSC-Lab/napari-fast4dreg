@@ -20,9 +20,24 @@ import torch.nn.functional as F
 
 from ._device import DeviceInfo, device_semaphore, probe, resolve_device
 
-__all__ = ["resample_volume", "resample_array", "project", "DEFAULT_TILE"]
+__all__ = ["resample_volume", "resample_array", "project", "tile_grid", "DEFAULT_TILE"]
 
 DEFAULT_TILE = (64, 256, 256)
+SAMPLE_VOXELS = 1 << 22         # voxels interpolated per step inside a tile (~4 M)
+
+
+def tile_grid(shape_zyx, tile, region=None):
+    """Tiles of the regular grid with origin 0 and step ``tile`` that meet
+    ``region`` (default: the whole shape). Yields ``(o0, o1)`` clipped to it."""
+    shape = tuple(int(s) for s in shape_zyx)
+    r0, r1 = region if region is not None else ((0, 0, 0), shape)
+    ranges = []
+    for a, b, t in zip(r0, r1, tile):
+        a, b, t = int(a), int(b), max(1, int(t))
+        ranges.append([(max(s, a), min(s + t, b)) for s in range((a // t) * t, b, t)])
+    for idx in itertools.product(*[range(len(r)) for r in ranges]):
+        yield (tuple(ranges[k][i][0] for k, i in enumerate(idx)),
+               tuple(ranges[k][i][1] for k, i in enumerate(idx)))
 
 
 def _corner_bbox(M, o0, o1):
@@ -112,41 +127,85 @@ def _cast(arr: np.ndarray, dtype) -> np.ndarray:
     return arr.astype(dtype, copy=False)
 
 
+def _sample_tile(st, M, o0, shape, lo, use_grid_sample, device):
+    """Interpolate one output tile from the slab ``st`` in bounded steps.
+
+    The coordinate grids cost about six float32 values per voxel, so the tile
+    is processed in pieces of at most ``SAMPLE_VOXELS`` voxels along its
+    first axes.
+    """
+    out = torch.empty(tuple(int(n) for n in shape), dtype=torch.float32, device=device)
+    plane = max(1, int(shape[1]) * int(shape[2]))
+    if plane <= SAMPLE_VOXELS:
+        dz = max(1, SAMPLE_VOXELS // plane)
+        pieces = [((z, 0), (min(z + dz, shape[0]), shape[1])) for z in range(0, shape[0], dz)]
+    else:
+        dy = max(1, SAMPLE_VOXELS // max(1, int(shape[2])))
+        pieces = [((z, y), (z + 1, min(y + dy, shape[1])))
+                  for z in range(shape[0]) for y in range(0, shape[1], dy)]
+    for (z0, y0), (z1, y1) in pieces:
+        sub = (z1 - z0, y1 - y0, shape[2])
+        coords = _local_coords(M, (o0[0] + z0, o0[1] + y0, o0[2]), sub, lo, device)
+        vals = _sample_grid_sample(st, coords) if use_grid_sample else _sample_gather(st, coords)
+        out[z0:z1, y0:y1] = vals
+    return out
+
+
 def resample_volume(read, in_shape, M, out_shape, *, device: DeviceInfo,
                     tile_shape=DEFAULT_TILE, out_dtype=np.float32,
-                    use_grid_sample: bool | None = None) -> np.ndarray:
-    """Resample one 3D volume.
+                    use_grid_sample: bool | None = None, region=None, sink=None):
+    """Resample one 3D volume, tile by tile.
 
     ``read(slices) -> ndarray`` returns ``input[slices]`` (any dtype); it is
     only called for regions inside the volume. ``M`` is the 4x4 voxel-space
-    matrix (output index -> input index). ``tile_shape=None`` processes the
-    whole output in one go.
+    matrix (output index -> input index).
+
+    Tiles lie on the regular grid with origin 0 and step ``tile_shape``
+    (``None``: one tile), intersected with ``region = (o0, o1)`` (default:
+    the whole output). Each tile reads only the input it needs.
+
+    With ``sink``, every finished tile is handed to ``sink(o0, o1, tile)``
+    and dropped, so memory is one tile; nothing is returned. Without it the
+    region is assembled and returned (for small volumes and tests).
     """
     in_shape = tuple(int(s) for s in in_shape)
     out_shape = tuple(int(s) for s in out_shape)
     M = np.asarray(M, float)
-    out = np.zeros(out_shape, dtype=out_dtype)
-    if min(out_shape) == 0:
+    r0, r1 = region if region is not None else ((0, 0, 0), out_shape)
+    r0 = tuple(int(a) for a in r0)
+    r1 = tuple(int(b) for b in r1)
+    rshape = tuple(b - a for a, b in zip(r0, r1))
+    out = None
+    if sink is None:
+        out = np.zeros(rshape, dtype=out_dtype)
+    if min(rshape) <= 0:
         return out
-    tile = out_shape if tile_shape is None else tuple(
-        max(1, min(int(t), s)) for t, s in zip(tile_shape, out_shape))
+    tile = rshape if tile_shape is None else tuple(max(1, int(t)) for t in tile_shape)
     if use_grid_sample is None:
         use_grid_sample = probe(device.id).grid_sample_3d
     tdev = device.torch_device
 
-    for o0 in itertools.product(*[range(0, s, t) for s, t in zip(out_shape, tile)]):
-        o1 = tuple(min(a + t, s) for a, t, s in zip(o0, tile, out_shape))
+    grid_region = (r0, r1)
+    if tile_shape is None:            # one tile = the region itself
+        tiles = [(r0, r1)]
+    else:
+        tiles = tile_grid(out_shape, tile, grid_region)
+    for o0, o1 in tiles:
+        shape = tuple(b - a for a, b in zip(o0, o1))
         lo, hi = _corner_bbox(M, o0, o1)
         slab, has_data = _fetch_slab(read, in_shape, lo, hi)
-        if not has_data:
-            continue
-        shape = tuple(b - a for a, b in zip(o0, o1))
-        with device_semaphore(device), torch.no_grad():
-            st = torch.from_numpy(slab).to(tdev)
-            coords = _local_coords(M, o0, shape, lo, tdev)
-            vals = _sample_grid_sample(st, coords) if use_grid_sample else _sample_gather(st, coords)
-            res = vals.cpu().numpy()
-        out[tuple(slice(a, b) for a, b in zip(o0, o1))] = _cast(res, out_dtype)
+        if has_data:
+            with device_semaphore(device), torch.no_grad():
+                st = torch.from_numpy(slab).to(tdev)
+                del slab
+                res = _sample_tile(st, M, o0, shape, lo, use_grid_sample, tdev).cpu().numpy()
+            res = _cast(res, out_dtype)
+        else:
+            res = np.zeros(shape, dtype=out_dtype)
+        if sink is not None:
+            sink(o0, o1, res)
+        else:
+            out[tuple(slice(a - b0, c - b0) for a, c, b0 in zip(o0, o1, r0))] = res
     return out
 
 

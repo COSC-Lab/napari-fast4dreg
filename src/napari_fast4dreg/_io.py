@@ -58,21 +58,26 @@ def _shard_for(shape_zyx, inner):
     return tuple(int(math.ceil(s / c) * c) for s, c in zip(shape_zyx, inner))
 
 
-def create_volume_array(store, shape_tczyx, dtype, *, inner=None, name=None,
-                        overwrite=True):
-    """TCZYX zarr v3 array with one shard per (t, c) volume.
+def create_volume_array(store, shape_tczyx, dtype, *, inner=None, shard_zyx=None,
+                        name=None, overwrite=True):
+    """TCZYX zarr v3 array with chunks ``(1, 1, *inner)`` and shards
+    ``(1, 1, *shard_zyx)`` (default: one shard per (t, c) volume).
 
-    Writing a whole (t, c) volume touches exactly one shard, so parallel
-    writers that each own one (t, c) never race on the same shard file.
-    ``store`` is a path, or a zarr Group when ``name`` is given.
+    Writers that each write whole shards never race on a shard file, and
+    whole-shard writes need no read-modify-write. ``shard_zyx`` must be a
+    multiple of ``inner``. ``store`` is a path, or a zarr Group when
+    ``name`` is given.
     """
     shape_tczyx = tuple(int(s) for s in shape_tczyx)
-    inner = tuple(inner or default_inner_chunks(shape_tczyx[2:]))
+    inner = tuple(int(c) for c in (inner or default_inner_chunks(shape_tczyx[2:])))
+    shard = tuple(int(s) for s in (shard_zyx or _shard_for(shape_tczyx[2:], inner)))
+    if any(s % c for s, c in zip(shard, inner)):
+        raise ValueError(f"Shard {shard} is not a multiple of the chunk {inner}.")
     kwargs = {
         "shape": shape_tczyx,
         "dtype": np.dtype(dtype),
         "chunks": (1, 1, *inner),
-        "shards": (1, 1, *_shard_for(shape_tczyx[2:], inner)),
+        "shards": (1, 1, *shard),
         "compressors": _compressor(),
         "fill_value": 0,
         "dimension_names": DIMS_TCZYX,
@@ -93,13 +98,14 @@ def create_plain_array(store, shape, dtype, chunks, overwrite=True):
 
 
 def create_ome_zarr(path, shape_tczyx, dtype, *, voxel_size, unit=None,
-                    name="registered", inner=None, attributes=None):
+                    name="registered", inner=None, shard_zyx=None, attributes=None):
     """OME-Zarr 0.5 image (zarr v3, TCZYX) with a single resolution level.
 
     Returns the full-resolution array (path "0").
     """
     root = zarr.open_group(str(path), mode="w", zarr_format=3)
-    arr = create_volume_array(root, shape_tczyx, dtype, inner=inner, name="0")
+    arr = create_volume_array(root, shape_tczyx, dtype, inner=inner, shard_zyx=shard_zyx,
+                              name="0")
     space = {"type": "space"}
     if unit:
         space["unit"] = unit
@@ -198,6 +204,15 @@ def _voxel_from_multiscale(ms):
         return None, None
 
 
+def _plane_tiles(shape, side=1024):
+    """Chunks for memory-mapped data: single planes cut into side x side tiles
+    (the pipeline merges them into budget-sized blocks)."""
+    shape = tuple(int(s) for s in shape)
+    if len(shape) < 2:
+        return shape
+    return (1,) * (len(shape) - 2) + (min(shape[-2], side), min(shape[-1], side))
+
+
 def read_image(filepath):
     """Open an image lazily.
 
@@ -216,6 +231,13 @@ def read_image(filepath):
         with tifffile.TiffFile(str(path)) as tif:
             voxel, unit = _tiff_voxel_size(tif)
         try:
+            # Uncompressed contiguous data (e.g. ImageJ hyperstacks): memory-map
+            # it, so any sub-region is read without loading whole pages.
+            mm = tifffile.memmap(str(path), mode="r")
+            return da.from_array(mm, chunks=_plane_tiles(mm.shape)), voxel, unit
+        except Exception:  # noqa: BLE001  (compressed / tiled: use the zarr view)
+            pass
+        try:
             store = tifffile.imread(str(path), aszarr=True)
             z = zarr.open(store, mode="r")
             if isinstance(z, zarr.Group):
@@ -230,7 +252,8 @@ def read_image(filepath):
         return image, voxel, unit
 
     if suffix == ".npy":
-        return da.from_array(np.load(str(path), mmap_mode="r")), None, None
+        mm = np.load(str(path), mmap_mode="r")
+        return da.from_array(mm, chunks=_plane_tiles(mm.shape)), None, None
 
     if suffix == ".zarr" or path.is_dir():
         node = zarr.open(str(path), mode="r")

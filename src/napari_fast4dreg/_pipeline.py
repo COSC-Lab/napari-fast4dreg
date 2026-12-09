@@ -34,6 +34,19 @@ from dask.callbacks import Callback
 
 from . import _transforms as tf
 from ._axis_utils import convert_to_ctzyx, revert_to_original_axis_order
+from ._chunked import (
+    INNER,
+    MiB,
+    block_plan,
+    block_proxy,
+    median_column_tiles,
+    median_columns,
+    preview,
+    preview_factors,
+    reduce_projection,
+    shard_for,
+    tile_plan,
+)
 from ._device import (
     available_cpus,
     available_memory_bytes,
@@ -41,14 +54,20 @@ from ._device import (
     device_for_run,
     probe,
 )
-from ._estimate import estimate_rotation, estimate_series, phase_correlation
+from ._estimate import (
+    coarse_to_fine_shift,
+    estimate_rotation,
+    estimate_series,
+    phase_correlation,
+)
 from ._io import (
+    _plane_tiles,
     create_ome_zarr,
     create_plain_array,
     create_volume_array,
     parse_voxel_size,
 )
-from ._resample import DEFAULT_TILE, project, resample_volume
+from ._resample import project, resample_volume, tile_grid
 from ._validation import (
     Fast4DRegWarning,
     check_dtype,
@@ -70,21 +89,22 @@ def proxy_factors(shape_zyx, voxel, budget, min_samples=64):
 
     Greedily coarsens the axis with the finest (proxy) spacing, but keeps at
     least ``min_samples`` samples along every axis that has them, so a thin
-    axis (usually Z) keeps its full resolution.
+    axis (usually Z) keeps its full resolution. Factors are powers of two, so
+    the chunk-wise input blocks can be aligned to them.
     """
     shape = np.asarray(shape_zyx, int)
     voxel = np.asarray(voxel, float)
     f = np.ones(3, int)
     while np.prod(shape // f) > budget:
         candidates = [i for i in range(3)
-                      if shape[i] // (f[i] + 1) >= min(min_samples, shape[i])
-                      and shape[i] // (f[i] + 1) >= 1]
+                      if shape[i] // (f[i] * 2) >= min(min_samples, shape[i])
+                      and shape[i] // (f[i] * 2) >= 1]
         if not candidates:
             candidates = [int(np.argmax(shape // f))]
-            if shape[candidates[0]] // (f[candidates[0]] + 1) < 1:
+            if shape[candidates[0]] // (f[candidates[0]] * 2) < 1:
                 break
         i = min(candidates, key=lambda k: voxel[k] * f[k])
-        f[i] += 1
+        f[i] *= 2
     return tuple(int(x) for x in f)
 
 
@@ -157,6 +177,106 @@ def _run_dask(progress, label, fn, num_workers):
     yield progress.event(1.0, f"{label} (done)")
     progress.next()
     return result
+
+
+def _as_dask(image):
+    """Lazy view of the input without whole-array chunks or hashing.
+
+    Arrays with their own chunking (zarr, h5py) keep it; in-memory arrays
+    are cut into plane tiles (the block plan merges them as needed).
+    """
+    if isinstance(image, da.Array):
+        return image
+    if not hasattr(image, "shape") or not hasattr(image, "dtype"):
+        image = np.asarray(image)
+    native = getattr(image, "chunks", None)
+    if not (isinstance(native, tuple) and len(native) == len(image.shape)
+            and all(isinstance(c, (int, np.integer)) for c in native)):
+        native = _plane_tiles(image.shape)
+    return da.from_array(image, chunks=native, name=False)
+
+
+def _axis_chunks(n, t):
+    n, t = int(n), max(1, int(t))
+    return tuple(min(t, n - s) for s in range(0, n, t)) or (0,)
+
+
+def _largest_divisor_le(n, cap):
+    for d in range(max(1, min(int(n), int(cap))), 0, -1):
+        if int(n) % d == 0:
+            return d
+    return 1
+
+
+def _output_tiles(out_shape, budget, tile_shape, output_chunks):
+    """Output tile (= shard) and inner chunk."""
+    if tile_shape is None:
+        return tile_plan(out_shape, budget, 4, inner=output_chunks)
+    tile = tuple(int(v) for v in tile_shape)
+    if output_chunks:
+        inner = tuple(int(v) for v in output_chunks)
+    else:
+        inner = tuple(_largest_divisor_le(t, c) for t, c in zip(tile, INNER))
+    if any(t % c for t, c in zip(tile, inner)):
+        raise ValueError(
+            f"tile_shape {tile} must be a multiple of output_chunks {inner} on every axis.")
+    return tile, inner
+
+
+def _projection_stores(ref, kind, tmp, tag, n_t, shape_zyx, budget):
+    """Zarr targets for the XY / ZX projections of ``ref`` (T, Z, Y, X).
+
+    For mean / max / min the projections are block reductions of ``ref`` and
+    the arrays get the same chunk grid as the dask result, so the stores
+    never touch a chunk from two tasks. For median the arrays get the column
+    tiling of ``_median_pass`` and no dask sources are returned.
+    """
+    n_z, n_y, n_x = (int(s) for s in shape_zyx)
+    if kind == "median":
+        xy_t, zx_t = median_column_tiles(shape_zyx, budget)
+        pxy = create_plain_array(tmp / f"{tag}_xy.zarr", (n_t, n_y, n_x), np.float32, (1, *xy_t))
+        pzx = create_plain_array(tmp / f"{tag}_zx.zarr", (n_t, n_z, n_x), np.float32, (1, *zx_t))
+        return pxy, pzx, [], []
+    xy = reduce_projection(ref, 1, kind)
+    zx = reduce_projection(ref, 2, kind)
+    pxy = create_plain_array(tmp / f"{tag}_xy.zarr", (n_t, n_y, n_x), np.float32,
+                             (1, xy.chunks[1][0], xy.chunks[2][0]))
+    pzx = create_plain_array(tmp / f"{tag}_zx.zarr", (n_t, n_z, n_x), np.float32,
+                             (1, zx.chunks[1][0], zx.chunks[2][0]))
+    return pxy, pzx, [xy, zx], [pxy, pzx]
+
+
+def _median_pass(reader_for, n_t, shape_zyx, budget, pxy, pzx):
+    """Exact median projections from column reads (no whole volume)."""
+    xy_t, zx_t = median_column_tiles(shape_zyx, budget)
+
+    def task(t):
+        for which, (a0, a1, b0, b1), arr in median_columns(reader_for(t), shape_zyx,
+                                                            xy_t, zx_t):
+            (pxy if which == "xy" else pzx)[t, a0:a1, b0:b1] = arr
+
+    return lambda: dask.compute(*[dask.delayed(task)(t) for t in range(n_t)])
+
+
+def _previews(progress, tmp, tag, pxy, pzx, n_t, shape_zyx, gxy, gzx, workers):
+    """Block-mean previews (<= 2048 px a side) of the stored projections,
+    read in row bands. Generator: yields progress, returns the arrays."""
+    n_z, n_y, n_x = (int(s) for s in shape_zyx)
+    sxy = (n_y // gxy[0], n_x // gxy[1])
+    szx = (n_z // gzx[0], n_x // gzx[1])
+    vxy = create_plain_array(tmp / f"{tag}_xy_preview.zarr", (n_t, *sxy), np.float32,
+                             (1, *[max(1, v) for v in sxy]))
+    vzx = create_plain_array(tmp / f"{tag}_zx_preview.zarr", (n_t, *szx), np.float32,
+                             (1, *[max(1, v) for v in szx]))
+
+    def task(t):
+        vxy[t] = preview(lambda r0, r1: pxy[t, r0:r1], (n_y, n_x), gxy)
+        vzx[t] = preview(lambda r0, r1: pzx[t, r0:r1], (n_z, n_x), gzx)
+
+    yield from _run_dask(progress, "Projection previews",
+                         lambda: dask.compute(*[dask.delayed(task)(t) for t in range(n_t)]),
+                         workers)
+    return vxy, vzx
 
 
 def _volume_workers(bytes_per_task, num_workers):
@@ -253,6 +373,7 @@ def run_registration(
     proxy_voxels=4_000_000,
     output_chunks=None,
     tile_shape=None,
+    max_tile_mb=64,
     keep_temp_files=False,
     export_data=True,
     swap_channels_and_time=False,
@@ -287,7 +408,7 @@ def run_registration(
 
     if image is None:
         raise ValueError("No image given. Select an image layer or pass an array.")
-    image = da.asarray(image)
+    image = _as_dask(image)
     input_shape = tuple(image.shape)
     if image.ndim < 2 or image.ndim > 5:
         raise ValueError(
@@ -333,7 +454,9 @@ def run_registration(
     est = _EstimationDevice(dev.torch_device if caps.fft else torch.device("cpu"), note)
     workers = int(num_workers or default_num_workers())
     torch.set_num_threads(max(1, available_cpus()))
-    tile = tuple(int(v) for v in tile_shape) if tile_shape else DEFAULT_TILE
+    if not float(max_tile_mb) > 0:
+        raise ValueError(f"max_tile_mb must be positive, got {max_tile_mb}.")
+    budget = int(float(max_tile_mb) * MiB)
 
     output_dir = check_output_dir(output_dir)
     tmp = output_dir / f"{output_name}_tmp"
@@ -342,17 +465,33 @@ def run_registration(
     tmp.mkdir(parents=True)
 
     norm_pass = normalize_channels and len(refs) > 1
-    n_stages = 4 + int(norm_pass) + int(bool(rot_planes)) * 2
+    median = projection_type == "median"
+    n_stages = (5 + int(norm_pass) + int(median) + int(bool(rot_planes)) * 3
+                + int(bool(rot_planes) and median))
     progress = _Progress(n_stages)
+
+    # ---- chunk plan: every task is bounded by ~one block / tile ---------------
+    factors = proxy_factors(in_shape, voxel, proxy_voxels) if axial else (1, 1, 1)
+    native = tuple(max(data.chunks[k]) for k in (2, 3, 4))
+    native_bytes = (max(data.chunks[0]) * max(data.chunks[1]) * int(np.prod(native))
+                    * dtype.itemsize)
+    if native_bytes > 8 * budget:
+        note(f"The input is stored in chunks of about {native_bytes / MiB:.0f} MiB "
+             f"(shape {tuple(max(c) for c in data.chunks)}); each is read whole once, "
+             f"which needs that much memory per worker. For lower memory use, store "
+             f"the data in smaller chunks (zarr, tiled TIFF) or pass a dask array "
+             f"with smaller chunks.")
+    block, in_inner = block_plan(native, in_shape, budget, 4, multiple_of=factors)
+    data = data.rechunk((1, 1, *block))
+
     start = progress.event(0, (
         f"Converting to dask array: {axis_order} {input_shape} -> TCZYX {data.shape}; "
-        f"device {dev.label}; {workers} worker(s)"))
+        f"blocks {block}; device {dev.label}; {workers} worker(s)"))
     yield start
     yield from flush_notes(start)
 
-    vol_f32 = n_z * n_y * n_x * 4
-    io_workers = _volume_workers(vol_f32 * (len(refs) + 3), workers)
-    data = data.rechunk((1, 1, n_z, n_y, n_x))
+    block_bytes = int(np.prod(block)) * 4
+    io_workers = _volume_workers(block_bytes * (len(refs) + 4), workers)
 
     # ---- optional: channel ranges for normalisation ---------------------------
     norm = None
@@ -364,49 +503,49 @@ def run_registration(
                                     lambda: dask.compute(*tasks), io_workers)
         norm = {c: (float(vals[2 * i]), float(vals[2 * i + 1])) for i, c in enumerate(refs)}
 
-    # ---- pass 1: stage input, projections, proxy ------------------------------
+    # ---- pass 1: stage input, projections, proxy (block by block) -------------
     ref = None
     for c in refs:
         v = data[:, c].astype(np.float32)
         if norm is not None:
-            lo, hi = norm[c]
-            v = (v - lo) / (hi - lo + 1e-10)
+            lo_, hi_ = norm[c]
+            v = (v - lo_) / (hi_ - lo_ + 1e-10)
         ref = v if ref is None else ref + v                 # (T, Z, Y, X)
 
-    def _proj(block, axis, kind):
-        return project(block[0], axis, kind)[None]
-
-    proj_xy = ref.map_blocks(_proj, axis=0, kind=projection_type, drop_axis=1,
-                             chunks=((1,) * n_t, (n_y,), (n_x,)), dtype=np.float32)
-    proj_zx = ref.map_blocks(_proj, axis=1, kind=projection_type, drop_axis=2,
-                             chunks=((1,) * n_t, (n_z,), (n_x,)), dtype=np.float32)
-
-    src_arr = create_volume_array(tmp / "input.zarr", data.shape, dtype)
-    pxy_arr = create_plain_array(tmp / "proj_xy.zarr", (n_t, n_y, n_x), np.float32, (1, n_y, n_x))
-    pzx_arr = create_plain_array(tmp / "proj_zx.zarr", (n_t, n_z, n_x), np.float32, (1, n_z, n_x))
-    sources, targets = [data, proj_xy, proj_zx], [src_arr, pxy_arr, pzx_arr]
+    src_arr = create_volume_array(tmp / "input.zarr", data.shape, dtype, inner=in_inner,
+                                  shard_zyx=shard_for(block, in_shape, in_inner))
+    sources, targets = [data], [src_arr]
+    pxy_arr, pzx_arr, more_src, more_tgt = _projection_stores(
+        ref, projection_type, tmp, "proj", n_t, in_shape, budget)
+    sources += more_src
+    targets += more_tgt
 
     if axial:
-        factors = proxy_factors(in_shape, voxel, proxy_voxels)
         pshape = tuple(s // f for s, f in zip(in_shape, factors))
         pvox = tuple(v * f for v, f in zip(voxel, factors))
-
-        def _coarsen(block):
-            v = block[0][:pshape[0] * factors[0], :pshape[1] * factors[1], :pshape[2] * factors[2]]
-            v = v.reshape(pshape[0], factors[0], pshape[1], factors[1], pshape[2], factors[2])
-            return v.mean(axis=(1, 3, 5), dtype=np.float32)[None]
-
-        proxy = ref.map_blocks(_coarsen, chunks=((1,) * n_t, *[(p,) for p in pshape]),
-                               dtype=np.float32)
-        proxy_arr = create_plain_array(tmp / "proxy.zarr", (n_t, *pshape), np.float32, (1, *pshape))
+        proxy = block_proxy(ref, factors, pshape)
+        proxy_arr = create_plain_array(
+            tmp / "proxy.zarr", (n_t, *pshape), np.float32,
+            (1, *[max(1, c[0]) for c in proxy.chunks[1:]]))
         sources.append(proxy)
         targets.append(proxy_arr)
 
     yield from _run_dask(progress, "Reading input and computing projections",
                          lambda: da.store(sources, targets, lock=False), io_workers)
+    if median:
+        yield from _run_dask(
+            progress, "Median projections",
+            _median_pass(lambda t: _ref_reader(src_arr, t, refs, norm), n_t, in_shape,
+                         budget, pxy_arr, pzx_arr),
+            _volume_workers(budget * 2, workers))
+
+    gxy = preview_factors((n_y, n_x))
+    gzx = preview_factors((n_z, n_x))
+    pv_xy, pv_zx = yield from _previews(progress, tmp, "proj", pxy_arr, pzx_arr, n_t,
+                                        in_shape, gxy, gzx, workers)
 
     if n_t > 1 and (correct_xy or correct_z or rot_planes):
-        flat = [t for t in range(n_t) if not np.ptp(np.asarray(pxy_arr[t])) > 0]
+        flat = [t for t in range(n_t) if not np.ptp(np.asarray(pv_xy[t])) > 0]
         if flat:
             what = "timepoint(s)" if not swap_channels_and_time else "channel(s)"
             shown = flat if len(flat) <= 10 else [*flat[:10], "..."]
@@ -414,6 +553,11 @@ def run_registration(
                  "their drift cannot be measured and is treated as 0. Check that "
                  "ref_channel and the axis order are correct.")
             yield from flush_notes(progress.event(0, "Checked reference signal"))
+
+    # Large projections are never loaded whole: rotation (alpha) uses the
+    # preview, translation goes coarse (preview) to fine (full-res patches).
+    big_xy = n_y * n_x * 4 > budget
+    big_zx = n_z * n_x * 4 > budget
 
     # ---- pass 2: rotation -----------------------------------------------------
     alpha = np.zeros(n_t)
@@ -435,9 +579,13 @@ def run_registration(
     if rot_planes:
         yield progress.event(0.0, "Estimating rotation...")
         if "xy" in rot_planes:
+            if big_xy:
+                frame_xy, spacing_xy = (lambda t: np.asarray(pv_xy[t])), (
+                    voxel[1] * gxy[0], voxel[2] * gxy[1])
+            else:
+                frame_xy, spacing_xy = (lambda t: np.asarray(pxy_arr[t])), (voxel[1], voxel[2])
             alpha, conf["rotation_xy"] = estimate_series(
-                lambda t: np.asarray(pxy_arr[t]), n_t, reference_mode,
-                rot_pair("xy", (voxel[1], voxel[2])), 0.0)
+                frame_xy, n_t, reference_mode, rot_pair("xy", spacing_xy), 0.0)
             yield progress.event(0.33, "Estimated XY plane rotation (alpha)")
 
         if axial:
@@ -482,18 +630,44 @@ def run_registration(
 
     rotated = bool(np.any(alpha) or np.any(beta) or np.any(gamma))
     if rotated and (correct_xy or correct_z):
-        def reproject(t):
+        # Rotation-corrected reference, tile by tile; projected by the same
+        # block reductions as pass 1, so no task holds more than one tile.
+        rtile, _ = tile_plan(in_shape, budget, 4)
+        rot_chunks = ((1,) * n_t, *[_axis_chunks(n, t) for n, t in zip(in_shape, rtile)])
+
+        def rot_block(_template, block_info=None):
+            loc = block_info[None]["array-location"]
+            t = loc[0][0]
+            o0 = tuple(int(r[0]) for r in loc[1:])
+            o1 = tuple(int(r[1]) for r in loc[1:])
             A = tf.about_center(tf.rotation_from_angles(alpha[t], beta[t], gamma[t]), center)
             vol = resample_volume(_ref_reader(src_arr, t, refs, norm), in_shape,
                                   tf.to_voxel(A, voxel), in_shape, device=dev,
-                                  tile_shape=tile, out_dtype=np.float32)
-            pxy_arr[t] = project(vol, 0, projection_type)
-            pzx_arr[t] = project(vol, 1, projection_type)
+                                  tile_shape=None, region=(o0, o1), out_dtype=np.float32)
+            return vol[None]
 
-        yield from _run_dask(
-            progress, "Projecting rotation-corrected data",
-            lambda: dask.compute(*[dask.delayed(reproject)(t) for t in range(n_t)]),
-            _volume_workers(vol_f32 * 3, workers))
+        rot_ref = da.empty((n_t, *in_shape), chunks=rot_chunks, dtype=np.float32).map_blocks(
+            rot_block, dtype=np.float32)
+        rworkers = _volume_workers(int(np.prod(rtile)) * 4 * 4 + 128 * MiB, workers)
+        if median:
+            rot_arr = create_plain_array(tmp / "rotated_ref.zarr", (n_t, *in_shape),
+                                         np.float32, (1, *rtile))
+            yield from _run_dask(progress, "Rotating reference channel",
+                                 lambda: da.store(rot_ref, rot_arr, lock=False), rworkers)
+            pxy_arr, pzx_arr, _, _ = _projection_stores(
+                None, "median", tmp, "proj_rot", n_t, in_shape, budget)
+            yield from _run_dask(
+                progress, "Median projections (rotation-corrected)",
+                _median_pass(lambda t: (lambda sl: np.asarray(rot_arr[(t, *sl)])), n_t,
+                             in_shape, budget, pxy_arr, pzx_arr),
+                _volume_workers(budget * 2, workers))
+        else:
+            pxy_arr, pzx_arr, rsrc, rtgt = _projection_stores(
+                rot_ref, projection_type, tmp, "proj_rot", n_t, in_shape, budget)
+            yield from _run_dask(progress, "Projecting rotation-corrected data",
+                                 lambda: da.store(rsrc, rtgt, lock=False), rworkers)
+        pv_xy, pv_zx = yield from _previews(progress, tmp, "proj_rot", pxy_arr, pzx_arr,
+                                            n_t, in_shape, gxy, gzx, workers)
     elif rot_planes:
         progress.next()
 
@@ -504,14 +678,24 @@ def run_registration(
     def trans_pair(a, b):
         return est(phase_correlation, a, b)
 
+    def series(arr, pv, g, shape2d, big):
+        if not big:
+            return estimate_series(lambda t: np.asarray(arr[t]), n_t, reference_mode,
+                                   trans_pair, np.zeros(2))
+
+        def pair(ta, tb):
+            return est(coarse_to_fine_shift, np.asarray(pv[ta]), np.asarray(pv[tb]), g,
+                       lambda sl: np.asarray(arr[(ta, *sl)]),
+                       lambda sl: np.asarray(arr[(tb, *sl)]), shape2d)
+
+        return estimate_series(lambda t: t, n_t, reference_mode, pair, np.zeros(2))
+
     if correct_xy:
-        vals, conf["xy"] = estimate_series(lambda t: np.asarray(pxy_arr[t]), n_t,
-                                           reference_mode, trans_pair, np.zeros(2))
+        vals, conf["xy"] = series(pxy_arr, pv_xy, gxy, (n_y, n_x), big_xy)
         shift[:, 1] = vals[:, 0] * voxel[1]
         shift[:, 2] = vals[:, 1] * voxel[2]
     if correct_z:
-        vals, conf["z"] = estimate_series(lambda t: np.asarray(pzx_arr[t]), n_t,
-                                          reference_mode, trans_pair, np.zeros(2))
+        vals, conf["z"] = series(pzx_arr, pv_zx, gzx, (n_z, n_x), big_zx)
         shift[:, 0] = vals[:, 0] * voxel[0]
     yield progress.event(1.0, "Drift estimated")
     progress.next()
@@ -540,6 +724,7 @@ def run_registration(
     z_drift = np.stack([-shift[:, 0] / voxel[0], np.zeros(n_t)], axis=1)
     rotation_xy, rotation_zx, rotation_zy = -alpha, -beta, -gamma
 
+    tile, out_inner = _output_tiles(out_shape, budget, tile_shape, output_chunks)
     meta = {
         "version": _package_version(),
         "transforms": transforms.tolist(),
@@ -552,30 +737,39 @@ def run_registration(
             "crop_output": bool(crop_output), "normalize_channels": bool(normalize_channels),
             "max_rotation_deg": max_rotation_deg, "min_axial_planes": min_axial_planes,
             "min_rotation_confidence": min_rotation_confidence,
+            "tile_shape": list(tile), "max_tile_mb": float(max_tile_mb),
         },
         "notes": notes,
     }
 
-    # ---- pass 3: resample once --------------------------------------------------
+    # ---- pass 3: resample once, one task per output tile (= shard) ------------
     out_path = output_dir / f"{output_name}.zarr"
     out_arr = create_ome_zarr(out_path, (n_t, n_c, *out_shape), dtype, voxel_size=voxel,
                               unit=unit if voxel_known else None, name=output_name,
-                              inner=output_chunks, attributes={"fast4dreg": meta})
+                              inner=out_inner, shard_zyx=tile,
+                              attributes={"fast4dreg": meta})
 
-    def resample_task(t, c):
+    def resample_task(t, c, o0, o1):
         M = tf.to_voxel(transforms[t], voxel, out_offset=lo)
+        dst = (t, c, *[slice(a, b) for a, b in zip(o0, o1)])
         if out_shape == in_shape and np.allclose(M, np.eye(4), atol=1e-9):
-            out_arr[t, c] = np.asarray(src_arr[t, c])
+            out_arr[dst] = np.asarray(src_arr[dst])
             return
-        out_arr[t, c] = resample_volume(
-            lambda sl: np.asarray(src_arr[(t, c, *sl)]), in_shape, M, out_shape,
-            device=dev, tile_shape=tile, out_dtype=dtype)
 
+        def sink(a0, a1, block):
+            out_arr[(t, c, *[slice(x, y) for x, y in zip(a0, a1)])] = block
+
+        resample_volume(lambda sl: np.asarray(src_arr[(t, c, *sl)]), in_shape, M, out_shape,
+                        device=dev, tile_shape=None, region=(o0, o1), out_dtype=dtype,
+                        sink=sink)
+
+    tiles = list(tile_grid(out_shape, tile))
     yield from _run_dask(
-        progress, "Resampling",
-        lambda: dask.compute(*[dask.delayed(resample_task)(t, c)
-                               for t in range(n_t) for c in range(n_c)]),
-        _volume_workers(vol_f32 * 3, workers))
+        progress, f"Resampling ({len(tiles) * n_t * n_c} tiles of {tile})",
+        lambda: dask.compute(*[dask.delayed(resample_task)(t, c, o0, o1)
+                               for t in range(n_t) for c in range(n_c)
+                               for o0, o1 in tiles]),
+        _volume_workers(int(np.prod(tile)) * 4 * 4 + 128 * MiB, workers))
 
     # ---- exports ------------------------------------------------------------------
     def _conf(key):
@@ -614,7 +808,8 @@ def run_registration(
         shutil.rmtree(tmp, ignore_errors=True)
     progress.next()
 
-    reg = da.from_zarr(out_arr, chunks=(1, 1, *out_shape))   # TCZYX
+    reg = da.from_zarr(out_arr, chunks=(1, 1, *[min(t_, s_) for t_, s_ in
+                                                zip(tile, out_shape)]))   # TCZYX
     reg = da.swapaxes(reg, 0, 1)                              # CTZYX
     if swap_channels_and_time:
         reg = da.swapaxes(reg, 0, 1)
