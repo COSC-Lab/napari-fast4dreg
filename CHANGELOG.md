@@ -30,6 +30,7 @@ The new defaults are in a new function, `correct_drift()` / `correct_drift_from_
 - **zarr ≥ 3 and torch** are required (see *Dependencies*). zarr 3 still reads zarr v2 stores, so existing data stays readable.
 - **Results can differ** from 0.2 by sub-pixel amounts, because the resampling engine is new. They can differ more where the 0.2 bugs listed under *Fixed* applied.
 - **Temporary files** are written to `<name>_tmp/` instead of `tmp_data_1.zarr` / `tmp_data_2.zarr`. You only see them with `keep_temp_files=True`.
+- **GUI install:** the `napari` extra installs **PyQt6** instead of PyQt5, because napari ≥ 0.10 needs Qt ≥ 6.7. An environment that already has PyQt5 and an older napari keeps working.
 - **napari widget:**
   - it writes OME-Zarr (`<layer>_registered.zarr`, array `0`, TCZYX);
   - *Correct rotation* is off by default;
