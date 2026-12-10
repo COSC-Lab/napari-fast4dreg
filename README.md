@@ -30,6 +30,7 @@ This is a Python port of the original Fast4DReg Fiji Plugin, with added rotation
 - **Safe rotation**: ZX/ZY rotation is skipped for thin stacks, and implausible or low-confidence angles are rejected with a warning
 - **GPU acceleration (torch)**: NVIDIA (CUDA) or AMD (ROCm) GPUs, then Apple Silicon (MPS) or Intel Arc (XPU), then CPU; pick a specific GPU from the widget's dropdown
 - **OME-Zarr output**: zarr v3 / OME-Zarr 0.5 with sharding (few files, HPC friendly) and the transforms stored in the metadata
+- **Multipage TIFF export** (optional): an ImageJ hyperstack with one page per plane and channel that opens directly in Fiji; written plane by plane, so it works for data larger than memory
 - **Flexible projection methods**: Average, Max, Median, or Min projection
 - **Reference modes**: Relative (frame-to-frame) or First Frame correction
 - **Multi-channel support**: Use multiple reference channels with optional normalization
@@ -123,11 +124,13 @@ set_device("cuda:0")
 
 ## Usage 
 
+**New to Fast4DReg?** Follow the step-by-step [TUTORIAL.md](TUTORIAL.md), with screenshots, on the example data in this repository.
+
 ### Quick Start
 
 1. **Load your image**: Drag and drop your image (or use the test image from this repository) into napari. Don't worry about file size—napari uses dask internally to handle even the largest images.
 
-2. **Open the plugin**: Navigate to `Plugins → napari-fast4dreg → Fast4DReg` in the napari menu.
+2. **Open the plugin**: choose **Fast4DReg** in the napari **Plugins** menu.
 
 3. **Configure settings**:
 
@@ -172,6 +175,7 @@ set_device("cuda:0")
      - ☐ **Rotation Correction** - off by default; tick the planes to correct: *XY* (turning in the image plane), *ZX* / *ZY* (tilt). Tilt is skipped for stacks with fewer z-slices than *Min z-slices for tilt* (default 16), and angles above *Max rotation between frames* are rejected
      - ☐ **Crop Output** - cut away the empty borders the correction shifts in
      - ☑ **Export drift table and plot** - save the drift per frame (CSV), transforms (JSON) and a plot (PNG)
+     - ☐ **Also save as multipage TIFF (Fiji)** - also save the result as `<layer>_registered.tif`, an ImageJ hyperstack that opens directly in Fiji
 
    - **Compute device (GPU / CPU)**: *Auto* or a specific GPU/CPU (use *Refresh devices* after plugging in an eGPU)
 
@@ -293,6 +297,7 @@ result = correct_drift(
     max_rotation_deg=5.0,     # reject larger per-step angles
     device="cuda:1",          # or "auto", "mps", "cpu"
     keep_temp_files=True,     # Keep temporary files
+    export_tiff=True,         # also write registered.tif (ImageJ hyperstack)
     return_drifts=True        # Include drift data in result
 )
 ```
@@ -313,6 +318,7 @@ Written to the output directory (`<name>` is `registered` for the API, `<layer>_
 - **`<name>_drifts.csv`**: per-frame corrections: `x-drift`, `y-drift`, `z-drift` (pixels), `rotation-xy`, `rotation-zx`, `rotation-zy` (degrees) and the confidence of each estimate
 - **`<name>_transforms.json`**: one 4×4 drift matrix per frame (physical units, zyx order; `registered(p) = raw_t(A_t @ p)`)
 - **`<name>_drift_analysis.png`**: 4-panel plot of all corrections
+- **`<name>.tif`** (with `export_tiff=True`, widget: *Also save as multipage TIFF*): the registered image as a multipage ImageJ hyperstack in **TZCYX** order, one page per z-plane and channel, with the voxel size as ImageJ calibration. It opens directly in Fiji/ImageJ. It is written from the zarr output one z-slab at a time, so it works for data larger than memory. It is uncompressed, so it needs as much disk space as the raw image. Files over 4 GB use ImageJ's large-file layout, which Fiji, tifffile and napari read. ImageJ only stores uint8, uint16, int16 and float32; other types are saved as float32, with a note.
 - **`<name>_tmp/`**: staged input and projections while running; removed at the end unless `keep_temp_files=True`
 
 ## Performance Tips
@@ -415,6 +421,8 @@ New:
 - Out-of-memory processing: fully chunk-wise by default, with bounded memory for deep and wide stacks and all cores busy (`max_tile_mb`, `tile_shape`); whole volumes optional (`memory_mode="whole"` / `"auto"`)
 - torch backend for NVIDIA/AMD/Apple/Intel GPUs with device dropdown; `list_devices()`, `set_device()`
 - Voxel size from file metadata, `voxel_size=` parameter
+- Multipage ImageJ TIFF export (`export_tiff=True`; widget checkbox *Also save as multipage TIFF (Fiji)*), written plane by plane for data larger than memory
+- Step-by-step [TUTORIAL.md](TUTORIAL.md) with screenshots
 - Synthetic round-trip test suite and VSC (Slurm) validation scripts in `vsc/`
 - Clear error and warning messages (see *Messages and Troubleshooting*): settings are checked before any data is read, skipped corrections (e.g. Z correction without a Z axis) are reported instead of silently ignored, and the widget shows problems in its status line before you run
 

@@ -11,6 +11,11 @@ Key Features:
 - Flexible reference channel selection (single or multiple channels)
 - Progress callbacks for integration
 - Efficient out-of-memory processing with dask/zarr
+
+Examples 1-7 use the 0.2 API (``register_image_from_file``), which keeps its
+0.2 defaults and output layout. Example 8 uses the 0.3 API
+(``correct_drift_from_file``: OME-Zarr output) and the multipage TIFF export.
+A step-by-step walkthrough with screenshots is in TUTORIAL.md.
 """
 
 from pathlib import Path
@@ -250,6 +255,29 @@ def example_7_gpu_acceleration():
     print()
 
 
+def example_8_new_api_and_tiff():
+    """Example 8: 0.3 API (OME-Zarr output) plus a multipage TIFF for Fiji."""
+    print("="*60)
+    print("Example 8: correct_drift_from_file + multipage TIFF")
+    print("="*60)
+
+    from napari_fast4dreg import correct_drift_from_file
+
+    example_dir = Path(__file__).parent / "example_files"
+    result = correct_drift_from_file(
+        example_dir / "xtitched_organoid_timelapse_ch0_cytosol_ch1_nuclei.tif",
+        axis_order="TZCYX",
+        ref_channel=1,
+        output_dir=example_dir / "api_output_example8",
+        output_name="organoid_registered",
+        export_tiff=True,       # also write organoid_registered.tif (ImageJ hyperstack)
+    )
+    print(f"  OME-Zarr: {result['output_path']}")
+    for kind, path in result["files"].items():
+        print(f"  {kind:10s} {path}")
+    print()
+
+
 if __name__ == "__main__":
     print("\n" + "="*60)
     print("napari-fast4dreg API Examples")
@@ -290,6 +318,11 @@ if __name__ == "__main__":
         example_7_gpu_acceleration()
     except Exception as e:
         print(f"Example 7 failed: {e}\n")
+
+    try:
+        example_8_new_api_and_tiff()
+    except Exception as e:
+        print(f"Example 8 failed: {e}\n")
 
     print("="*60)
     print("All examples completed!")

@@ -23,7 +23,8 @@ Use the API-only installation if you only need programmatic access and want to a
 ```python
 import napari
 viewer = napari.Viewer()
-# Load image in viewer, then use Plugins → napari-fast4dreg → Fast4DReg
+# Load image in viewer, then choose Fast4DReg in the Plugins menu
+# (step-by-step walkthrough with screenshots: TUTORIAL.md)
 ```
 
 ### 2. Programmatic API (In Your Script)
@@ -140,6 +141,7 @@ Keyword-only (new in 0.3):
 | `output_format` | str | `"ome-zarr"` (`correct_drift`), `"legacy"` (`register_image`) | `"ome-zarr"`: OME-Zarr 0.5 image (TCZYX, data at `<name>.zarr/0`); `"legacy"`: the 0.2 layout, one plain zarr **v2** array in the input's axis order (readable with zarr 2 and 3; axis names in the `_ARRAY_DIMENSIONS` attribute) |
 | `output_name` | str | "registered" | Base name of the output files |
 | `export_data` | bool | True (`correct_drift`), False (`register_image`) | Write drift CSV, transforms JSON and plot |
+| `export_tiff` | bool | False | Also write `<name>.tif`: a multipage ImageJ hyperstack (TZCYX, one page per plane and channel, voxel size as calibration) that opens in Fiji. Written from the zarr output one z-slab at a time (works for data larger than memory). ImageJ stores uint8/uint16/int16/float32; other types are saved as float32, with a note |
 
 ## Return Value
 
@@ -159,7 +161,7 @@ Dictionary containing:
     'voxel_size': tuple,             # (z, y, x) used
     'confidence': dict,              # per-frame confidence of each estimate
     'crop_box': (lo, hi),            # output region in input voxels (zyx)
-    'files': dict,                   # csv / transforms / plot paths
+    'files': dict,                   # paths of the exported csv / transforms / plot / tiff
     'device': str,                   # device used
     'memory_mode': str,              # 'whole' or 'chunked': how it ran
     'elapsed_s': float,              # run time in seconds

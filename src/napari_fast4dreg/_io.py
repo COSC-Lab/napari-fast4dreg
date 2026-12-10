@@ -161,6 +161,9 @@ class LegacyOutput:
         v = v.reshape([key5[i].stop - key5[i].start for i in self.order]
                       + [1] * len(self.missing))
         v = v.transpose(np.argsort(self.order + self.missing))
+        # an axis the user's data lacks has length 1: an empty slice of it is empty
+        v = v[tuple(slice(0, key5[i].stop - key5[i].start) if i in self.missing
+                    else slice(None) for i in range(5))]
         return v.squeeze(axis=tuple(ints)) if ints else v
 
 

@@ -64,6 +64,8 @@ Processing is chunk-wise by default. Peak memory follows the tile size, not the 
 
 - `correct_drift()` / `correct_drift_from_file()`: the 0.3 entry points (OME-Zarr output, rotation off, drift table and plot exported).
 - Out-of-memory, chunk-wise processing. New keywords: `max_tile_mb`, `tile_shape`, and `memory_mode` (`"chunked"` default, `"whole"`, `"auto"`). `"auto"` falls back to chunk-wise processing when the data does not fit in memory.
+- Multipage ImageJ TIFF export: `export_tiff=True`, or the widget checkbox *Also save as multipage TIFF (Fiji)*. It writes `<name>.tif`, a TZCYX hyperstack with one page per plane and channel and the voxel size as calibration. It is written plane by plane from the zarr output, so it works for data larger than memory.
+- `TUTORIAL.md`: a step-by-step walkthrough with screenshots of the plugin and the Python API.
 - `output_format`: `"ome-zarr"`, or `"legacy"` for the 0.2 layout in zarr v2. `"legacy"` is the default of `register_image`.
 - GPU support through torch (NVIDIA, AMD, Apple, Intel). The widget has a device dropdown, and the API adds `list_devices()` and `set_device()`.
 - Voxel size is read from file metadata. A `voxel_size=` parameter sets it by hand.
