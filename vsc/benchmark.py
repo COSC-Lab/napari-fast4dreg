@@ -56,7 +56,10 @@ def _kwargs(case):
 def run_one(case, data, out, device, extra=None):
     """Register one case with whatever napari_fast4dreg is importable."""
     import napari_fast4dreg
-    from napari_fast4dreg import register_image_from_file
+
+    # 0.3 API (OME-Zarr output) when present, else the 0.2 function
+    register_image_from_file = (getattr(napari_fast4dreg, "correct_drift_from_file", None)
+                                or napari_fast4dreg.register_image_from_file)
 
     src = (Path(__file__).resolve().parents[1] / "example_files" / ORGANOID
            if case == "organoid" else Path(data) / f"{case}_input.zarr")

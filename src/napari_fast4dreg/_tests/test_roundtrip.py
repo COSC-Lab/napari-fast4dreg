@@ -1,8 +1,9 @@
 """Round-trip tests: inject known drift, register, check it is undone.
 
-These tests go through the public ``register_image`` API only, so the same
-file also runs against older releases (keyword arguments an older release
-does not know are dropped). Tests that need newer internals skip themselves
+These tests go through the public API only (``correct_drift``, or
+``register_image`` on releases before 0.3), so the same file also runs
+against older releases (keyword arguments an older release does not know are
+dropped). Tests that need newer internals skip themselves
 when those modules are missing.
 
 Environment variables:
@@ -16,7 +17,7 @@ import os
 import numpy as np
 import pytest
 
-from napari_fast4dreg import register_image
+import napari_fast4dreg as nf
 
 from .synthetic import (
     apply_drift,
@@ -27,13 +28,14 @@ from .synthetic import (
 )
 
 DEVICE = os.environ.get("FAST4DREG_TEST_DEVICE", "cpu")
-_PARAMS = inspect.signature(register_image).parameters
+REGISTER = getattr(nf, "correct_drift", None) or nf.register_image   # 0.3 API, else 0.2
+_PARAMS = inspect.signature(REGISTER).parameters
 NEW_API = "voxel_size" in _PARAMS
 ROT_KEYS = {"xy": "rotation_xy", "zx": "rotation_zx", "zy": "rotation_zy"}
 
 
 def run_register(image, tmp_path, **kwargs):
-    """Call register_image, dropping kwargs this version does not accept."""
+    """Call the registration API, dropping kwargs this version does not accept."""
     base = {
         "axis_order": "CTZYX",
         "ref_channel": 0,
@@ -44,7 +46,7 @@ def run_register(image, tmp_path, **kwargs):
     }
     base.update(kwargs)
     accepted = {k: v for k, v in base.items() if k in _PARAMS}
-    result = register_image(image, **accepted)
+    result = REGISTER(image, **accepted)
     result["_dropped"] = sorted(set(base) - set(accepted))
     return result
 

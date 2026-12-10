@@ -11,7 +11,7 @@ import zarr
 from dask.callbacks import Callback
 from scipy.ndimage import shift as nd_shift
 
-from napari_fast4dreg import _chunked, _estimate, _resample, register_image
+from napari_fast4dreg import _chunked, _estimate, _resample, correct_drift
 from napari_fast4dreg import _transforms as tf
 
 from .synthetic import blobs
@@ -225,15 +225,15 @@ def test_pipeline_tasks_stay_within_budget(tmp_path):
     img = _drifting_stack()
     budget_mb = 0.25                                         # one volume is 2.5 MiB
     with _MaxResult() as cb:
-        small = register_image(img, axis_order="CTZYX", output_dir=tmp_path / "a",
-                               device=DEVICE, export_data=False, max_tile_mb=budget_mb)
+        small = correct_drift(img, axis_order="CTZYX", output_dir=tmp_path / "a",
+                              device=DEVICE, export_data=False, max_tile_mb=budget_mb)
     assert cb.max <= 2 * budget_mb * MiB, (cb.max, cb.key)
 
     shards = zarr.open_group(str(small["output_path"]), mode="r")["0"].shards
     assert np.prod(shards[2:]) * 4 <= budget_mb * MiB
 
-    big = register_image(img, axis_order="CTZYX", output_dir=tmp_path / "b",
-                         device=DEVICE, export_data=False)
+    big = correct_drift(img, axis_order="CTZYX", output_dir=tmp_path / "b",
+                        device=DEVICE, export_data=False)
     np.testing.assert_allclose(small["xy_drift"], big["xy_drift"], atol=0.1)
     np.testing.assert_allclose(small["z_drift"], big["z_drift"], atol=0.1)
     a = np.asarray(small["registered_image"])
@@ -243,8 +243,8 @@ def test_pipeline_tasks_stay_within_budget(tmp_path):
 
 def test_registered_image_chunks_are_tiles(tmp_path):
     img = _drifting_stack()
-    res = register_image(img, axis_order="CTZYX", output_dir=tmp_path, device=DEVICE,
-                         export_data=False, max_tile_mb=0.25)
+    res = correct_drift(img, axis_order="CTZYX", output_dir=tmp_path, device=DEVICE,
+                        export_data=False, max_tile_mb=0.25)
     reg = res["registered_image"]
     assert max(int(np.prod(c)) for c in
                [tuple(ch[0] for ch in reg.chunks)]) * 4 <= 0.25 * MiB
@@ -280,8 +280,8 @@ def test_process_rss_and_release_memory():
 # ---------------------------------------------------------------------------
 
 def _register(img, tmp_path, name, **kw):
-    return register_image(img, axis_order="CTZYX", output_dir=tmp_path / name,
-                          device=DEVICE, export_data=False, **kw)
+    return correct_drift(img, axis_order="CTZYX", output_dir=tmp_path / name,
+                         device=DEVICE, export_data=False, **kw)
 
 
 def test_auto_uses_whole_volumes_when_they_fit(tmp_path):

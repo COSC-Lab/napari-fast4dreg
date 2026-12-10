@@ -1,5 +1,6 @@
-"""Backward compatibility with napari-fast4dreg 0.2: signatures, legacy
-output layout and the old helper functions."""
+"""Backward compatibility with napari-fast4dreg 0.2 ("don't break user
+space"): the 0.2 names keep their signatures, defaults, result keys and output
+file; the old helper functions still exist."""
 
 from __future__ import annotations
 
@@ -13,7 +14,11 @@ from scipy.ndimage import shift as nd_shift
 
 import napari_fast4dreg as nf
 from napari_fast4dreg import _fast4Dreg_functions as legacy
-from napari_fast4dreg import register_image
+from napari_fast4dreg import (
+    correct_drift,
+    register_image,
+    register_image_from_file,
+)
 
 from .synthetic import blobs
 
@@ -28,7 +33,8 @@ V02_API = {
     "register_image_from_file": ["filepath", "axis_order"],
 }
 V02_DEFAULTS = {"axis_order": "CTZYX", "ref_channel": 0, "output_dir": "./fast4dreg_output",
-                "correct_xy": True, "correct_z": True, "crop_output": False,
+                "correct_xy": True, "correct_z": True, "correct_rotation": True,
+                "crop_output": False,
                 "projection_type": "average", "reference_mode": "relative",
                 "normalize_channels": False, "keep_temp_files": False,
                 "progress_callback": None, "return_drifts": True}
@@ -64,6 +70,7 @@ def test_v02_exports_exist():
     for name in V02_EXPORTS:
         assert hasattr(nf, name), name
     assert nf.fast4dreg is nf.register_image and nf.register is nf.register_image
+    assert callable(nf.correct_drift) and callable(nf.correct_drift_from_file)
 
 
 @pytest.mark.parametrize("name", list(V02_API))
@@ -77,7 +84,15 @@ def test_v02_signature_prefix_unchanged(name):
         defaults = {p.name: p.default for p in params}
         for k, v in V02_DEFAULTS.items():
             assert defaults[k] == v, k
-        assert defaults["correct_rotation"] is False             # documented change
+        assert defaults["output_format"] == "legacy" and defaults["export_data"] is False
+
+
+def test_new_api_has_same_parameters_with_new_defaults():
+    new = inspect.signature(correct_drift).parameters
+    assert list(new)[:len(V02_API["register_image"])] == V02_API["register_image"]
+    assert new["correct_rotation"].default is False
+    assert new["output_format"].default == "ome-zarr"
+    assert new["export_data"].default is True
 
 
 @pytest.mark.parametrize("name", list(V02_FUNCTIONS))
@@ -87,7 +102,7 @@ def test_v02_helpers_keep_their_signature(name):
 
 
 # ---------------------------------------------------------------------------
-# output_format="legacy": the 0.2 layout
+# register_image (0.2 API): the 0.2 output file and result
 # ---------------------------------------------------------------------------
 
 def _stack():
@@ -95,6 +110,16 @@ def _stack():
     frames = [ref, nd_shift(ref, (0, 1.5, -2.0), order=1), nd_shift(ref, (1, 3.0, -4.0), order=1)]
     tzyx = np.stack(frames).astype(np.float32)
     return np.stack([tzyx, 0.5 * tzyx], axis=2)                 # T, Z, C, Y, X
+
+
+def _assert_v02_file(path, shape, axis_order):
+    stored = zarr.open_array(str(path), mode="r")
+    assert stored.metadata.zarr_format == 2                      # readable by zarr 2
+    assert (path / ".zarray").is_file()
+    assert stored.shape == shape
+    assert stored.attrs["_ARRAY_DIMENSIONS"] == list(axis_order.lower())
+    assert "fast4dreg" in stored.attrs
+    return np.asarray(stored[...])
 
 
 @pytest.mark.parametrize("axis_order,take", [
@@ -105,22 +130,72 @@ def _stack():
     ("TCYX", lambda a: a[:, 2]),
 ])
 @pytest.mark.parametrize("max_tile_mb", [None, 0.01])
-def test_legacy_output_is_plain_array_in_input_order(tmp_path, axis_order, take,
-                                                     max_tile_mb):
+def test_register_image_writes_v02_file(tmp_path, axis_order, take, max_tile_mb):
     img = np.ascontiguousarray(take(_stack()))
-    kw = {"axis_order": axis_order, "device": DEVICE, "export_data": False,
-          "max_tile_mb": max_tile_mb, "correct_xy": "T" in axis_order,
+    kw = {"axis_order": axis_order, "device": DEVICE, "max_tile_mb": max_tile_mb,
+          "correct_xy": "T" in axis_order, "correct_rotation": False,
           "correct_z": "Z" in axis_order and "T" in axis_order}
-    leg = register_image(img, output_dir=tmp_path / "legacy", output_format="legacy", **kw)
-    ome = register_image(img, output_dir=tmp_path / "ome", **kw)
-    stored = zarr.open(str(leg["output_path"]), mode="r")
-    assert isinstance(stored, zarr.Array)                        # not an OME-Zarr group
-    assert stored.shape == img.shape
-    assert list(stored.metadata.dimension_names) == list(axis_order.lower())
-    a = np.asarray(stored[...])
+    leg = register_image(img, output_dir=tmp_path / "legacy", **kw)
+    new = correct_drift(img, output_dir=tmp_path / "ome", export_data=False, **kw)
+    assert leg["output_path"] == tmp_path / "legacy" / "registered.zarr"
+    a = _assert_v02_file(leg["output_path"], img.shape, axis_order)
+    assert a.dtype == img.dtype
     np.testing.assert_array_equal(a, np.asarray(leg["registered_image"]))
-    np.testing.assert_allclose(a, np.asarray(ome["registered_image"]), atol=1e-5)
-    assert "fast4dreg" in stored.attrs
+    np.testing.assert_allclose(a, np.asarray(new["registered_image"]), atol=1e-5)
+    assert isinstance(zarr.open(str(new["output_path"]), mode="r"), zarr.Group)  # OME-Zarr
+
+
+def test_register_image_result_and_files_match_v02(tmp_path):
+    img = _stack()
+    out = tmp_path / "out"
+    res = register_image(img, axis_order="TZCYX", output_dir=out, correct_z=False,
+                         correct_rotation=False, device=DEVICE)
+    # 0.2 returned drift keys only for the corrections that ran
+    assert "xy_drift" in res and res["xy_drift"].shape == (3, 2)
+    for key in ("z_drift", "rotation_xy", "rotation_zx", "rotation_zy"):
+        assert key not in res
+    # 0.2 wrote only registered.zarr (no drift table / plot); temp files removed
+    assert sorted(p.name for p in out.iterdir()) == ["registered.zarr"]
+
+    res = register_image(img, axis_order="TZCYX", output_dir=tmp_path / "r", device=DEVICE)
+    for key, shape in (("xy_drift", (3, 2)), ("z_drift", (3, 2)), ("rotation_xy", (3,)),
+                       ("rotation_zx", (3,)), ("rotation_zy", (3,))):
+        assert np.asarray(res[key]).shape == shape               # rotation on by default
+
+    res = register_image(img, axis_order="TZCYX", output_dir=tmp_path / "n", device=DEVICE,
+                         correct_rotation=False, return_drifts=False)
+    assert {"registered_image", "output_path"} <= set(res) and "xy_drift" not in res
+
+
+def test_register_image_crops_only_with_xy_and_z(tmp_path):
+    # 0.2 cropped only when both XY and Z correction were on
+    img = _stack()
+    kw = {"axis_order": "TZCYX", "device": DEVICE, "correct_rotation": False,
+          "crop_output": True}
+    xy_only = register_image(img, output_dir=tmp_path / "a", correct_z=False, **kw)
+    assert xy_only["registered_image"].shape == img.shape
+    both = register_image(img, output_dir=tmp_path / "b", **kw)
+    assert both["registered_image"].shape[3] < img.shape[3]       # Y cropped
+
+
+def test_register_image_from_file_uses_v02_defaults(tmp_path):
+    img = _stack()
+    src = tmp_path / "in.npy"
+    np.save(src, img)
+    res = register_image_from_file(src, output_dir=tmp_path / "o", device=DEVICE,
+                                   correct_rotation=False)
+    _assert_v02_file(res["output_path"], img.shape, "TZCYX")
+    assert "z_drift" in res and "rotation_xy" not in res
+
+
+def test_register_image_accepts_new_options(tmp_path):
+    res = register_image(_stack(), axis_order="TZCYX", output_dir=tmp_path, device=DEVICE,
+                         correct_rotation=False, output_format="ome-zarr",
+                         voxel_size=(2.0, 0.5, 0.5), export_data=True)
+    assert isinstance(zarr.open(str(res["output_path"]), mode="r"), zarr.Group)
+    assert any(p.suffix == ".csv" for p in tmp_path.iterdir())
+    with pytest.raises(TypeError):
+        register_image(_stack(), axis_order="TZCYX", output_dir=tmp_path, no_such_option=1)
 
 
 def test_legacy_output_with_swapped_channels_and_time(tmp_path):
@@ -138,14 +213,13 @@ def test_legacy_output_with_swapped_channels_and_time(tmp_path):
         except StopIteration as stop:
             res = stop.value
             break
-    stored = zarr.open(str(res["output_path"]), mode="r")
-    assert stored.shape == img.shape
-    np.testing.assert_array_equal(np.asarray(stored[...]), np.asarray(res["registered_image"]))
+    a = _assert_v02_file(res["output_path"], img.shape, "CTYX")
+    np.testing.assert_array_equal(a, np.asarray(res["registered_image"]))
 
 
 def test_unknown_output_format(tmp_path):
     with pytest.raises(ValueError, match="Unknown output_format"):
-        register_image(_stack(), axis_order="TZCYX", output_dir=tmp_path,
+        correct_drift(_stack(), axis_order="TZCYX", output_dir=tmp_path,
                        output_format="tiff", device=DEVICE)
 
 

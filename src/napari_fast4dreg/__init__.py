@@ -4,7 +4,14 @@ __tag__ = "v0.3.0"
 from ._device import get_device, list_devices, set_device
 from ._fast4Dreg_functions import get_gpu_info, set_gpu_acceleration
 from ._validation import Fast4DRegWarning
-from .api import fast4dreg, register, register_image, register_image_from_file
+from .api import (
+    correct_drift,
+    correct_drift_from_file,
+    fast4dreg,
+    register,
+    register_image,
+    register_image_from_file,
+)
 
 try:
     from ._widget import Fast4DReg_widget
@@ -17,6 +24,8 @@ except Exception:  # noqa: BLE001  # pragma: no cover - optional napari dependen
 
 __all__ = (
     "Fast4DReg_widget",
+    "correct_drift",
+    "correct_drift_from_file",
     "register_image",
     "register_image_from_file",
     "fast4dreg",

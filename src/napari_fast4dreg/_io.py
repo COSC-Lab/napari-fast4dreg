@@ -1,4 +1,5 @@
-"""Zarr (v3) storage, OME-Zarr output and file readers with voxel sizes."""
+"""Zarr storage (v3; v2 for the 0.2-compatible output), OME-Zarr output and
+file readers with voxel sizes."""
 
 from __future__ import annotations
 
@@ -98,17 +99,22 @@ def create_plain_array(store, shape, dtype, chunks, overwrite=True):
 
 
 class LegacyOutput:
-    """Plain zarr array in the user's axis order (the v0.2 ``registered.zarr``
-    layout), written through TCZYX-indexed tile writes.
+    """The v0.2 ``registered.zarr``: one plain zarr **v2** array in the user's
+    axis order, readable by zarr 2 and zarr 3, written through TCZYX-indexed
+    tile writes.
 
     ``out[t, c, z0:z1, y0:y1, x0:x1] = block`` stores ``block`` (ZYX) at the
     matching position of the user-ordered array; axes the user's order lacks
-    are dropped. Chunks are ``inner`` on Z/Y/X and 1 on T/C, shards are the
-    output tile, so every tile write is one whole shard, as for OME-Zarr.
+    are dropped. Chunks are the output tile on Z/Y/X and 1 on T/C (zarr v2
+    has no shards), so every tile write is one whole chunk. Compression is
+    Blosc lz4, zarr 2's default, as in 0.2. Axis names are stored in the
+    ``_ARRAY_DIMENSIONS`` attribute (xarray convention).
     """
 
     def __init__(self, path, axis_order, shape_tczyx, dtype, *, pipeline_axes,
-                 inner, shard_zyx, attributes=None):
+                 shard_zyx, attributes=None):
+        from numcodecs import Blosc
+
         letters = str(axis_order).upper()
         self.shape_tczyx = tuple(int(s) for s in shape_tczyx)
         # pipeline_axes: letter -> axis of the pipeline's TCZYX array
@@ -116,16 +122,14 @@ class LegacyOutput:
         self.missing = [i for i in range(5) if i not in self.order]
         shape = tuple(self.shape_tczyx[i] for i in self.order)
         zyx = {"Z": 0, "Y": 1, "X": 2}
-        chunks = tuple(int(inner[zyx[a]]) if a in zyx else 1 for a in letters)
-        shards = tuple(int(shard_zyx[zyx[a]]) if a in zyx else 1 for a in letters)
-        if any(s % c for s, c in zip(shards, chunks)):
-            raise ValueError(f"Shard {shards} is not a multiple of the chunk {chunks}.")
+        chunks = tuple(min(int(shard_zyx[zyx[a]]), n) if a in zyx else 1
+                       for a, n in zip(letters, shape))
         self.arr = zarr.create_array(
             store=str(path), shape=shape, dtype=np.dtype(dtype), chunks=chunks,
-            shards=shards, compressors=_compressor(), fill_value=0, zarr_format=3,
-            dimension_names=[a.lower() for a in letters], overwrite=True)
-        if attributes:
-            self.arr.attrs.update(attributes)
+            compressors=Blosc(cname="lz4", clevel=5, shuffle=Blosc.SHUFFLE),
+            fill_value=0, zarr_format=2, overwrite=True)
+        self.arr.attrs.update({"_ARRAY_DIMENSIONS": [a.lower() for a in letters],
+                               **(attributes or {})})
         self.chunks = chunks
 
     def __setitem__(self, key, value):

@@ -371,7 +371,7 @@ def _is_out_of_memory(exc):
 
 
 def run_registration(image, **kwargs):
-    """Generator behind :func:`napari_fast4dreg.register_image` and the widget.
+    """Generator behind :func:`napari_fast4dreg.correct_drift`, :func:`~napari_fast4dreg.register_image` and the widget.
 
     Yields progress events and returns the result dict. Chunk-wise by
     default (``memory_mode="chunked"``). With ``memory_mode="auto"`` whole
@@ -585,8 +585,8 @@ def _run_registration(
     elif output_format not in ("legacy",):
         raise ValueError(
             f"Unknown output_format {output_format!r}. Use 'ome-zarr' (OME-Zarr 0.5, "
-            "TCZYX, with voxel size; default) or 'legacy' (plain zarr array in the "
-            "input's axis order, the v0.2 layout).")
+            "TCZYX, with voxel size) or 'legacy' (the 0.2 layout: one plain zarr v2 "
+            "array in the input's axis order).")
     if max_tile_mb is not None and not float(max_tile_mb) > 0:
         raise ValueError(f"max_tile_mb must be positive, got {max_tile_mb}.")
     vol_bytes = int(np.prod(in_shape)) * 4
@@ -907,7 +907,7 @@ def _run_registration(
         pipeline_axes.update(Z=2, Y=3, X=4)
         out_arr = LegacyOutput(out_path, parse_axis_order(axis_order)[0],
                                (n_t, n_c, *out_shape), dtype, pipeline_axes=pipeline_axes,
-                               inner=out_inner, shard_zyx=tile,
+                               shard_zyx=tile,
                                attributes={"fast4dreg": meta})
     else:
         out_arr = create_ome_zarr(out_path, (n_t, n_c, *out_shape), dtype,
@@ -975,8 +975,7 @@ def _run_registration(
     progress.next()
 
     if output_format == "legacy":                             # already user order
-        reg = da.from_zarr(out_arr.arr, chunks=tuple(
-            min(sh, n) for sh, n in zip(out_arr.arr.shards, out_arr.arr.shape)))
+        reg = da.from_zarr(out_arr.arr, chunks=out_arr.chunks)
     else:
         reg = da.from_zarr(out_arr, chunks=(1, 1, *[min(t_, s_) for t_, s_ in
                                                     zip(tile, out_shape)]))   # TCZYX

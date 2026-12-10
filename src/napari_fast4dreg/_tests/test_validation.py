@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from napari_fast4dreg import Fast4DRegWarning, register_image
+from napari_fast4dreg import Fast4DRegWarning, correct_drift
 from napari_fast4dreg._axis_utils import convert_to_ctzyx
 from napari_fast4dreg._io import parse_voxel_size, read_image
 from napari_fast4dreg._validation import (
@@ -200,8 +200,8 @@ def test_api_raises_before_writing(tmp_path):
     img = np.random.default_rng(0).integers(0, 255, (3, 4, 32, 32), dtype=np.uint8)
     out = tmp_path / "out"
     with pytest.raises(ValueError, match="valid: 0-0|only valid reference channel is 0"):
-        register_image(img, axis_order="TZYX", ref_channel=2, output_dir=out,
-                       device="cpu")
+        correct_drift(img, axis_order="TZYX", ref_channel=2, output_dir=out,
+                      device="cpu")
     assert not out.exists()
 
 
@@ -209,9 +209,9 @@ def test_api_z_without_z_axis_warns_and_runs(tmp_path):
     img = np.random.default_rng(0).integers(0, 255, (3, 32, 32), dtype=np.uint8)
     messages = []
     with pytest.warns(Fast4DRegWarning, match="no Z axis"):
-        result = register_image(img, axis_order="TYX", output_dir=tmp_path,
-                                correct_z=True, device="cpu",
-                                progress_callback=messages.append)
+        result = correct_drift(img, axis_order="TYX", output_dir=tmp_path,
+                               correct_z=True, device="cpu",
+                               progress_callback=messages.append)
     assert result["registered_image"].shape == img.shape
     assert any(m.startswith("Warning: Z drift correction skipped") for m in messages)
     assert any("no Z axis" in n for n in result["notes"])
@@ -222,18 +222,18 @@ def test_api_empty_reference_frame_warns(tmp_path):
     img = rng.integers(1, 255, (3, 4, 32, 32)).astype(np.uint16)
     img[1] = 0
     with pytest.warns(Fast4DRegWarning, match="empty or uniform"):
-        register_image(img, axis_order="TZYX", output_dir=tmp_path, device="cpu")
+        correct_drift(img, axis_order="TZYX", output_dir=tmp_path, device="cpu")
 
 
 def test_api_unavailable_device(tmp_path):
     img = np.zeros((2, 4, 16, 16), np.uint8)
     with pytest.raises(ValueError, match="not available on this computer"):
-        register_image(img, axis_order="TZYX", output_dir=tmp_path, device="cuda:99")
+        correct_drift(img, axis_order="TZYX", output_dir=tmp_path, device="cuda:99")
 
 
 def test_unavailable_device_writes_nothing(tmp_path):
     img = np.zeros((2, 4, 16, 16), np.uint8)
     out = tmp_path / "out"
     with pytest.raises(ValueError, match="not available"):
-        register_image(img, axis_order="TZYX", output_dir=out, device="cuda:99")
+        correct_drift(img, axis_order="TZYX", output_dir=out, device="cuda:99")
     assert not out.exists()

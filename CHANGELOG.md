@@ -4,16 +4,36 @@ All notable changes to napari-fast4dreg. The project follows [semantic versionin
 
 ## [0.3.0] – 2026-12
 
-**⚠️ Breaking release.** Read the *Breaking changes* and *Dependencies* sections before upgrading from 0.2.x. To stay on the old version, pin `napari-fast4dreg<0.3`.
+**Scripts written for 0.2 keep working without changes.** The environment does change: read *Changes for everyone* and *Dependencies* before upgrading. To stay on the old version, pin `napari-fast4dreg<0.3`.
 
-### Breaking changes
+### Compatibility: the 0.2 API is unchanged
+
+`register_image`, `register_image_from_file`, `fast4dreg` and `register` keep the 0.2 behaviour. Tests check it against 0.2.7:
+- **Parameters and defaults:** the same names, order and defaults, including `correct_rotation=True`.
+- **Result keys:**
+  - `registered_image` in your axis order;
+  - `output_path`;
+  - with `return_drifts`, the drift keys only for the corrections that ran, with the 0.2 shapes and signs.
+- **Output file:** `output_dir/registered.zarr`, one plain zarr **v2** array in your axis order. Zarr 2 and zarr 3 can both open it.
+- **Unchanged behaviour:**
+  - `crop_output` only crops when both `correct_xy` and `correct_z` are on;
+  - no drift table or plot is written.
+- **Helpers still present:** the `_fast4Dreg_functions` helpers (including `translate_z_stack`), `set_gpu_acceleration` and `get_gpu_info`.
+
+These functions now run on the 0.3 engine, so they get its speed and its bug fixes. New features are opt-in keywords. For example, `register_image(..., output_format="ome-zarr", voxel_size=(2, 0.3, 0.3))` uses them.
+
+The new defaults are in a new function, `correct_drift()` / `correct_drift_from_file()`. It takes the same parameters, but writes OME-Zarr 0.5 (TCZYX, voxel size in the metadata), has rotation correction off, and writes the drift table and plot.
+
+### Changes for everyone
 
 - **Python ≥ 3.11** is required (was ≥ 3.8).
-- **zarr ≥ 3** is required. zarr 2 cannot open the files 0.3 writes, and 0.3 writes no zarr v2 files.
-- **New output format.** `registered.zarr` is now an OME-Zarr 0.5 group, with the image in array `0` in **TCZYX** order. In 0.2 it was one plain array in your input axis order. To keep the old layout (still zarr v3), pass `output_format="legacy"`. The `registered_image` returned by `register_image` is still in your input axis order.
-- **`correct_rotation` defaults to `False`**, in both the API and the widget (it was `True`). Pass `correct_rotation=True` to get rotation correction again.
-- **Temporary files** are written to `<name>_tmp/` instead of `tmp_data_1.zarr` / `tmp_data_2.zarr`. Scripts that read those files directly need updating.
-- **Backend.** All transformations run on torch. scipy, scikit-image and the optional pyclesperanto GPU path are gone. Results can differ from 0.2 by sub-pixel amounts. 0.3 also fixes the 0.2 bugs listed under *Fixed*, so its results can differ more where those bugs applied.
+- **zarr ≥ 3 and torch** are required (see *Dependencies*). zarr 3 still reads zarr v2 stores, so existing data stays readable.
+- **Results can differ** from 0.2 by sub-pixel amounts, because the resampling engine is new. They can differ more where the 0.2 bugs listed under *Fixed* applied.
+- **Temporary files** are written to `<name>_tmp/` instead of `tmp_data_1.zarr` / `tmp_data_2.zarr`. You only see them with `keep_temp_files=True`.
+- **napari widget:**
+  - it writes OME-Zarr (`<layer>_registered.zarr`, array `0`, TCZYX);
+  - *Correct rotation* is off by default;
+  - the controls have new, plain-language labels.
 
 ### Dependencies
 
@@ -27,18 +47,9 @@ All notable changes to napari-fast4dreg. The project follows [semantic versionin
 
 On a GPU machine, install the torch build that matches your driver before napari-fast4dreg (see *GPU acceleration* in the README).
 
-### Unchanged (API compatibility)
-
-These all still exist with the same parameter names and order, and tests check them against 0.2:
-- every 0.2 public function: `register_image`, `register_image_from_file`, `fast4dreg`, `register`, and the `_fast4Dreg_functions` helpers, including `translate_z_stack`;
-- every 0.2 parameter;
-- every 0.2 result key.
-
-All new parameters are optional keywords. Their defaults keep 0.2 behaviour, except for the changes listed above.
-
 ### Performance
 
-The results below are from a VSC Mindwell CPU node (16 cores, 64 GB RAM), best of 2 runs. 0.3 ran chunk-wise with `max_tile_mb=64`.
+The results below are from a VSC Mindwell CPU node (16 cores, 64 GB RAM), best of 2 runs. 0.3 ran `correct_drift` chunk-wise with `max_tile_mb=64`.
 
 | Dataset (T × Z × Y × X) | 0.2 time / peak RAM | 0.3 time / peak RAM |
 |---|---|---|
@@ -51,8 +62,9 @@ Processing is chunk-wise by default. Peak memory follows the tile size, not the 
 
 ### Added
 
+- `correct_drift()` / `correct_drift_from_file()`: the 0.3 entry points (OME-Zarr output, rotation off, drift table and plot exported).
 - Out-of-memory, chunk-wise processing. New keywords: `max_tile_mb`, `tile_shape`, and `memory_mode` (`"chunked"` default, `"whole"`, `"auto"`). `"auto"` falls back to chunk-wise processing when the data does not fit in memory.
-- `output_format` (`"ome-zarr"` default, `"legacy"`).
+- `output_format`: `"ome-zarr"`, or `"legacy"` for the 0.2 layout in zarr v2. `"legacy"` is the default of `register_image`.
 - GPU support through torch (NVIDIA, AMD, Apple, Intel). The widget has a device dropdown, and the API adds `list_devices()` and `set_device()`.
 - Voxel size is read from file metadata. A `voxel_size=` parameter sets it by hand.
 - One transform per timepoint, a single resampling pass, seam-free tiling, and sub-pixel translation.

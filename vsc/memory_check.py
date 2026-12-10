@@ -126,19 +126,19 @@ class _Profile:
 
 
 def run(name, out, max_tile_mb):
-    from napari_fast4dreg import register_image_from_file
+    from napari_fast4dreg import correct_drift_from_file
 
     case = CASES[name]
     prof = _Profile()
     t0 = time.time()
     with prof.cb:
-        res = _register(register_image_from_file, name, out, max_tile_mb, prof)
+        res = _register(correct_drift_from_file, name, out, max_tile_mb, prof)
     prof.close()
     return _report(name, case, res, t0, prof)
 
 
-def _register(register_image_from_file, name, out, max_tile_mb, prof):
-    return register_image_from_file(
+def _register(correct_drift_from_file, name, out, max_tile_mb, prof):
+    return correct_drift_from_file(
         str(Path(out) / f"{name}_input.zarr"), axis_order="TZYX",
         output_dir=str(Path(out) / f"{name}_out"), correct_xy=True,
         correct_z=name == "deep", correct_rotation=name == "deep",

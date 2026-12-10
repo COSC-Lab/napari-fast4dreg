@@ -28,6 +28,23 @@ viewer = napari.Viewer()
 
 ### 2. Programmatic API (In Your Script)
 
+There are two functions with the same parameters; only some defaults differ:
+
+| | `correct_drift()` (new in 0.3) | `register_image()` (0.2 API, unchanged) |
+|---|---|---|
+| Output file | OME-Zarr 0.5, TCZYX, array `0` | one plain zarr v2 array in your axis order (0.2 layout) |
+| `correct_rotation` | `False` | `True` |
+| `export_data` (CSV, JSON, plot) | `True` | `False` |
+| Drift keys in the result | all five | only for the corrections that ran |
+
+`register_image` keeps the 0.2 behaviour, enforced by tests, so scripts written for 0.2 run unchanged:
+- the same parameters, in the same order, with the same defaults;
+- the same result keys;
+- the same output file;
+- `crop_output` only crops when both `correct_xy` and `correct_z` are on.
+
+Both accept every option below. `register_image_from_file` / `correct_drift_from_file` load a file first. `fast4dreg` and `register` are aliases of `register_image`. The examples below use `register_image`; replace it with `correct_drift` to get the 0.3 defaults.
+
 ```python
 from napari_fast4dreg import register_image
 
@@ -95,8 +112,8 @@ xy_drift = result['xy_drift']
 | `output_dir` | str/Path | "./fast4dreg_output" | Output directory |
 | `correct_xy` | bool | True | Apply XY drift correction |
 | `correct_z` | bool | True | Apply Z drift correction (skipped with a warning if the data has no Z axis or one plane) |
-| `correct_rotation` | bool | False | Correct rotation in `rotation_planes` (estimated sequentially: XY→ZX→ZY); error if no plane is given |
-| `crop_output` | bool | False | Crop invalid regions |
+| `correct_rotation` | bool | False (`correct_drift`), True (`register_image`) | Correct rotation in `rotation_planes` (estimated sequentially: XY→ZX→ZY); error if no plane is given |
+| `crop_output` | bool | False | Crop to the region valid in every frame (`register_image`: only with `correct_xy` and `correct_z`, as in 0.2) |
 | `projection_type` | str | 'average' | 'average', 'max', 'median', 'min' |
 | `reference_mode` | str | 'relative' | 'relative' or 'first_frame' |
 | `normalize_channels` | bool | False | Normalize multi-channel reference |
@@ -120,9 +137,9 @@ Keyword-only (new in 0.3):
 | `tile_shape` | (z, y, x) | from `max_tile_mb` | Output tile = output shard (resampled and written in one go); multiple of `output_chunks` |
 | `max_tile_mb` | float | None (512, auto-lowered) | Chunk-wise memory budget per block / tile: 512 MiB, lowered automatically (to ≥ 32 MiB) when the free memory cannot hold two such tasks at once; setting it selects chunk-wise; peak memory ≈ `num_workers × a few × max_tile_mb`, independent of the image size |
 | `memory_mode` | str | `"chunked"` | `"chunked"`: tiles of `max_tile_mb`, fastest and lowest memory; `"whole"`: one whole volume per task; `"auto"`: whole volumes when one volume task fits in the free memory, else chunk-wise, with a chunk-wise restart after an out-of-memory error. Returned as `result["memory_mode"]` |
-| `output_format` | str | `"ome-zarr"` | `"ome-zarr"`: OME-Zarr 0.5 image (TCZYX, data at `<name>.zarr/0`); `"legacy"`: one plain zarr array in the input's axis order, the 0.2 layout (zarr v3) |
+| `output_format` | str | `"ome-zarr"` (`correct_drift`), `"legacy"` (`register_image`) | `"ome-zarr"`: OME-Zarr 0.5 image (TCZYX, data at `<name>.zarr/0`); `"legacy"`: the 0.2 layout, one plain zarr **v2** array in the input's axis order (readable with zarr 2 and 3; axis names in the `_ARRAY_DIMENSIONS` attribute) |
 | `output_name` | str | "registered" | Base name of the output files |
-| `export_data` | bool | True | Write drift CSV, transforms JSON and plot |
+| `export_data` | bool | True (`correct_drift`), False (`register_image`) | Write drift CSV, transforms JSON and plot |
 
 ## Return Value
 
@@ -130,8 +147,9 @@ Dictionary containing:
 ```python
 {
     'registered_image': dask.array.Array,  # lazy, same axis order as the input
-    'output_path': Path,             # OME-Zarr group (image at array "0", TCZYX)
-    # with return_drifts=True:
+    'output_path': Path,             # <output_dir>/registered.zarr: OME-Zarr group (array "0",
+                                     # TCZYX) or, with output_format="legacy", the 0.2 array
+    # with return_drifts=True (register_image: drift keys only for the corrections that ran):
     'xy_drift': np.ndarray,          # (T, 2) [y, x] correction in pixels
     'z_drift': np.ndarray,           # (T, 2) [z, 0] correction in pixels
     'rotation_xy': np.ndarray,       # (T,) correction angles, degrees
@@ -157,7 +175,7 @@ Sign convention: the drift values are **corrections** (the negative of the measu
 The `registered_image` is a **dask array**, meaning it's lazy-loaded from Zarr storage:
 
 ```python
-result = register_image(image, ...}
+result = correct_drift(image, ...)
 registered = result['registered_image']  # dask.array, not in RAM
 
 # Convert to numpy if needed (loads into memory, make sure it fits)

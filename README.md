@@ -45,7 +45,8 @@ This is a Python port of the original Fast4DReg Fiji Plugin, with added rotation
 
 ## Installation
 
-> **⚠️ Upgrading from 0.2? Version 0.3.0 has breaking changes.** It needs Python ≥ 3.11 and zarr ≥ 3, and it adds torch as a dependency. The output is now OME-Zarr 0.5 in TCZYX order; `output_format="legacy"` gives the old layout. `correct_rotation` now defaults to `False`. The 0.2 API (functions, parameters, result keys) is unchanged. See [CHANGELOG.md](CHANGELOG.md) for the full list. To stay on 0.2, use `pip install "napari-fast4dreg<0.3"`.
+> **Upgrading from 0.2?** Scripts written for 0.2 keep working unchanged. `register_image`, `register_image_from_file`, `fast4dreg` and `register` keep their 0.2 parameters, defaults, result keys and output file (one plain zarr v2 array in your axis order). The new features (OME-Zarr output, etc.) are in `correct_drift()`.
+> **The environment does change:** 0.3 needs Python ≥ 3.11, zarr ≥ 3 and torch, and no longer uses scipy or scikit-image. The napari widget now writes OME-Zarr and has rotation correction off by default. See [CHANGELOG.md](CHANGELOG.md). To stay on 0.2, use `pip install "napari-fast4dreg<0.3"`.
 
 ### Quick Install (with pip)
 
@@ -216,23 +217,32 @@ Different projection types are optimized for different data:
 
 ### Programmatic API (No GUI)
 
-Fast4DReg can be integrated into your workflows without the napari GUI using the programmatic API:
+Fast4DReg can be integrated into your workflows without the napari GUI using the programmatic API. There are two entry points with the same parameters:
+
+| | `correct_drift()` (new in 0.3) | `register_image()` (0.2 API) |
+|---|---|---|
+| Output file | OME-Zarr 0.5 (TCZYX, voxel size in metadata) | one plain zarr v2 array in your axis order, as in 0.2 |
+| `correct_rotation` default | `False` | `True` |
+| Drift table and plot | written | not written (`export_data=True` to write them) |
+| Result drift keys | always all five | only for the corrections that ran, as in 0.2 |
+
+Both run the same 0.3 engine and accept every option, so `register_image(..., output_format="ome-zarr")` is the same as `correct_drift(..., correct_rotation=True)`. `register_image_from_file` / `correct_drift_from_file` load a file first; `fast4dreg` and `register` are aliases of `register_image`, as in 0.2.
 
 ```python
-from napari_fast4dreg import register_image
+from napari_fast4dreg import correct_drift
 
 # Load your image (CTZYX format)
 import numpy as np
 image = np.load("my_timelapse.npy")  # Shape: (C, T, Z, Y, X)
 
 # Run registration
-result = register_image(
+result = correct_drift(
     image,
     ref_channel=0,
     voxel_size=(2.0, 0.3, 0.3),   # z, y, x (e.g. micrometer)
     correct_xy=True,
     correct_z=True,
-    correct_rotation=True,        # off by default
+    correct_rotation=True,        # off by default in correct_drift
     output_dir="./results"
 )
 
@@ -245,9 +255,9 @@ z_drift = result['z_drift']
 **Or load directly from file:**
 
 ```python
-from napari_fast4dreg import register_image_from_file
+from napari_fast4dreg import correct_drift_from_file
 
-result = register_image_from_file(
+result = correct_drift_from_file(
     "my_image.tif",
     axis_order="TZCYX",  # ImageJ format
     ref_channel=1,
@@ -261,7 +271,7 @@ result = register_image_from_file(
 def show_progress(message):
     print(f"Progress: {message}")
 
-result = register_image(
+result = correct_drift(
     image,
     ref_channel=0,
     progress_callback=show_progress,
@@ -272,7 +282,7 @@ result = register_image(
 **Advanced options:**
 
 ```python
-result = register_image(
+result = correct_drift(
     image,
     ref_channel="0,3,5",  # Multi-channel reference
     normalize_channels=True,
@@ -292,14 +302,14 @@ See `examples_api_usage.py` for more examples of programmatic usage.
 
 ## Output Files
 
-Written to the output directory (`<name>` is `registered` for the API, `<layer>_registered` in the widget):
+Written to the output directory (`<name>` is `registered` for the API, `<layer>_registered` in the widget). This is the `correct_drift` / widget output; `register_image` (0.2 API) writes only `registered.zarr`, in the 0.2 layout (last item).
 
 - **`<name>.zarr/`**: the registered image as OME-Zarr 0.5 (zarr v3), array `0`, axes **t, c, z, y, x** with the voxel size in the metadata
   - sharded by output tile (one whole volume, or chunk-wise tiles of ≤ 512 MiB as float32, flat for thin stacks), Blosc/zstd compressed; each tile is written once, as soon as it is resampled
   - open with `da.from_zarr("results/registered.zarr", component="0")`, napari-ome-zarr, or any OME-Zarr 0.5 reader
-  - `register_image` also returns it as a dask array in your input axis order
+  - it is also returned as `result["registered_image"]`, a dask array in your input axis order
   - the drift matrices and run parameters are stored under the `fast4dreg` attribute
-  - `output_format="legacy"` writes the 0.2 layout instead: one plain array in your input axis order (`zarr.open("results/registered.zarr")`), now in zarr v3 format
+  - `output_format="legacy"` (the `register_image` default) writes the 0.2 layout instead: one plain zarr **v2** array in your input axis order, readable with zarr 2 and 3 (`zarr.open("results/registered.zarr")`); chunks are the output tiles, Blosc/lz4 compressed, axis names in the `_ARRAY_DIMENSIONS` attribute
 - **`<name>_drifts.csv`**: per-frame corrections: `x-drift`, `y-drift`, `z-drift` (pixels), `rotation-xy`, `rotation-zx`, `rotation-zy` (degrees) and the confidence of each estimate
 - **`<name>_transforms.json`**: one 4×4 drift matrix per frame (physical units, zyx order; `registered(p) = raw_t(A_t @ p)`)
 - **`<name>_drift_analysis.png`**: 4-panel plot of all corrections
@@ -352,14 +362,21 @@ To turn warnings into errors in a script, use `warnings.simplefilter("error", na
 
 ### 0.3.0
 
-**⚠️ Breaking release.** Read this list before upgrading from 0.2. The full changelog is in [CHANGELOG.md](CHANGELOG.md).
+The full changelog is in [CHANGELOG.md](CHANGELOG.md).
 
-Breaking changes:
+**Scripts written for 0.2 keep working.** `register_image`, `register_image_from_file`, `fast4dreg` and `register` keep the 0.2 behaviour, enforced by tests:
+- the same parameters, in the same order, with the same defaults (including `correct_rotation=True`);
+- the same result keys;
+- the same output file: `registered.zarr`, one plain zarr v2 array in your axis order.
+
+The new defaults (OME-Zarr output, rotation off, drift table and plot) are in the new `correct_drift()`.
+
+What changes for everyone (environment, not code):
 - **Python ≥ 3.11** (was ≥ 3.8)
-- **zarr ≥ 3**: files written by 0.3 cannot be opened with zarr 2
-- Output is OME-Zarr 0.5 (zarr v3) with the image at array `0` in **TCZYX** order; `registered_image` in the result is still in your input axis order. `output_format="legacy"` writes the 0.2 layout (one plain array in your axis order), in zarr v3 format, which zarr 2 cannot read
-- `correct_rotation` now defaults to `False` (API and widget)
-- Temporary files live in `<name>_tmp/` instead of `tmp_data_1.zarr` / `tmp_data_2.zarr`
+- **zarr ≥ 3** and **torch** are required (see the table below)
+- Temporary files live in `<name>_tmp/` instead of `tmp_data_1.zarr` / `tmp_data_2.zarr` (only visible with `keep_temp_files=True`)
+- Results can differ from 0.2 by sub-pixel amounts (new resampling engine), and more where the 0.2 bugs listed under *Fixes* applied
+- **Widget:** writes OME-Zarr (`<layer>_registered.zarr`, array `0`, TCZYX), and *Correct rotation* is off by default
 
 Dependencies:
 
@@ -383,7 +400,7 @@ Speed and memory, compared with 0.2. Measured on a VSC Mindwell CPU node (16 cor
 
 Because processing is chunk-wise, 0.3 also completed *deep* and *wide* inside a 4 GB Slurm memory limit, smaller than one float32 volume (peak 3.0–3.5 GiB).
 
-Unchanged: every 0.2 function, parameter (name, order) and result key still exists (`register_image`, `register_image_from_file`, `fast4dreg`, `register`, the `_fast4Dreg_functions` helpers including `translate_z_stack`); new parameters are optional keywords with defaults that keep 0.2 behaviour except where listed above.
+Also unchanged: the `_fast4Dreg_functions` helpers (including `translate_z_stack`), `set_gpu_acceleration` and `get_gpu_info`. All new parameters are optional keywords.
 
 Fixes:
 - Rotation in ZX/ZY was measured on a patch no wider than the number of z-planes, producing random angles (e.g. −161°) on thin stacks and emptying timepoints. It is now measured on the whole projection in physical units, skipped for thin stacks, and implausible angles are rejected.
@@ -393,6 +410,7 @@ Fixes:
 - Drift plots were written to the current working directory; X/Y plot labels were swapped.
 
 New:
+- `correct_drift()` / `correct_drift_from_file()`: the 0.3 entry points. They write OME-Zarr 0.5, have rotation off, and export the drift table and plot. `output_format=` chooses between OME-Zarr and the 0.2 layout in either API
 - One transform per timepoint, single resampling pass, seam-free tiling, sub-pixel translation
 - Out-of-memory processing: fully chunk-wise by default, with bounded memory for deep and wide stacks and all cores busy (`max_tile_mb`, `tile_shape`); whole volumes optional (`memory_mode="whole"` / `"auto"`)
 - torch backend for NVIDIA/AMD/Apple/Intel GPUs with device dropdown; `list_devices()`, `set_device()`

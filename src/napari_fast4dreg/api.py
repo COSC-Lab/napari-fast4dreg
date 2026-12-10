@@ -1,12 +1,21 @@
 """
 Programmatic API for napari-fast4dreg.
 
+Two entry points:
+
+- :func:`correct_drift` (new in 0.3): writes an OME-Zarr 0.5 image, rotation
+  correction off by default.
+- :func:`register_image` (0.2 API, unchanged): same parameters, defaults,
+  result keys and output file (one plain zarr v2 array in your axis order)
+  as napari-fast4dreg 0.2. Existing scripts keep working without changes.
+  ``fast4dreg`` and ``register`` are aliases of it, as in 0.2.
+
 Example usage:
     >>> import numpy as np
-    >>> from napari_fast4dreg import register_image
+    >>> from napari_fast4dreg import correct_drift
     >>>
     >>> image = np.load("my_image.npy")          # CTZYX
-    >>> result = register_image(
+    >>> result = correct_drift(
     ...     image,
     ...     ref_channel=0,
     ...     voxel_size=(2.0, 0.3, 0.3),          # z, y, x in micrometer
@@ -29,11 +38,11 @@ from ._io import read_image
 from ._pipeline import run_registration
 from ._validation import Fast4DRegWarning
 
-__all__ = ["register_image", "register_image_from_file", "fast4dreg", "register",
-           "Fast4DRegWarning"]
+__all__ = ["correct_drift", "correct_drift_from_file", "register_image",
+           "register_image_from_file", "fast4dreg", "register", "Fast4DRegWarning"]
 
 
-def register_image(
+def correct_drift(
     image: Union[np.ndarray, da.Array],
     axis_order: str = "CTZYX",
     ref_channel: Union[int, str, list, tuple] = 0,
@@ -66,7 +75,12 @@ def register_image(
     export_data: bool = True,
 ) -> dict[str, Any]:
     """
-    Register a multi-dimensional image with the Fast4DReg algorithm.
+    Register a multi-dimensional image with the Fast4DReg algorithm (0.3 API).
+
+    Same parameters as :func:`register_image` (the 0.2 API) plus the
+    keyword-only options below; it differs only in its defaults: the output
+    is an OME-Zarr 0.5 image, rotation correction is off, and the drift
+    table and plot are exported.
 
     All drift (translation and, optionally, rotation) is estimated first and
     combined into one rigid transform per timepoint; the data is then
@@ -161,8 +175,9 @@ def register_image(
     output_format : {"ome-zarr", "legacy"}, default "ome-zarr"
         ``"ome-zarr"``: ``<output_name>.zarr`` is an OME-Zarr 0.5 image (zarr
         v3, TCZYX, voxel size in the metadata; data at ``<name>.zarr/0``).
-        ``"legacy"``: ``<output_name>.zarr`` is one plain zarr array in the
-        input's axis order, as written by napari-fast4dreg 0.2 (now zarr v3).
+        ``"legacy"``: ``<output_name>.zarr`` is one plain zarr v2 array in the
+        input's axis order, as written by napari-fast4dreg 0.2 (the default
+        of :func:`register_image`).
         ``registered_image`` is in the input's axis order either way.
     output_name : str, default "registered"
         Base name of the output files.
@@ -257,13 +272,122 @@ def register_image(
     return result
 
 
+def correct_drift_from_file(
+    filepath: Union[str, Path],
+    axis_order: str = "TZCYX",
+    **kwargs,
+) -> dict[str, Any]:
+    """
+    Load an image file and register it with :func:`correct_drift`.
+
+    Parameters
+    ----------
+    filepath : str or Path
+        TIFF / OME-TIFF (``.tif``, ``.tiff``), NumPy (``.npy``) or Zarr
+        (``.zarr``, v2 or v3, including OME-Zarr).
+    axis_order : str, default "TZCYX"
+        Axis order of the file (ImageJ hyperstacks are TZCYX).
+    **kwargs
+        Passed to :func:`correct_drift`. ``voxel_size`` and ``unit`` are
+        taken from the file metadata (OME, ImageJ, OME-Zarr) unless given.
+
+    Raises
+    ------
+    FileNotFoundError
+        If ``filepath`` does not exist.
+    ValueError
+        For unsupported formats, and everything :func:`correct_drift` raises.
+
+    Returns
+    -------
+    dict
+        As :func:`correct_drift`; ``registered_image`` is in ``axis_order``.
+    """
+    image, voxel, unit = read_image(filepath)
+    if kwargs.get("voxel_size") is None and voxel is not None:
+        kwargs["voxel_size"] = voxel
+        if kwargs.get("unit") is None and unit is not None:
+            kwargs["unit"] = unit
+    return correct_drift(image, axis_order=axis_order, **kwargs)
+
+
+# ---------------------------------------------------------------------------
+# 0.2 API: unchanged names, parameters, defaults, result keys and output file
+# ---------------------------------------------------------------------------
+
+def register_image(
+    image: Union[np.ndarray, da.Array],
+    axis_order: str = "CTZYX",
+    ref_channel: Union[int, str, list, tuple] = 0,
+    output_dir: Union[str, Path] = "./fast4dreg_output",
+    correct_xy: bool = True,
+    correct_z: bool = True,
+    correct_rotation: bool = True,
+    crop_output: bool = False,
+    projection_type: str = "average",
+    reference_mode: str = "relative",
+    normalize_channels: bool = False,
+    keep_temp_files: bool = False,
+    progress_callback: Optional[Callable[[str], None]] = None,
+    return_drifts: bool = True,
+    *,
+    output_format: str = "legacy",
+    export_data: bool = False,
+    **options: Any,
+) -> dict[str, Any]:
+    """
+    Register a multi-dimensional image (napari-fast4dreg 0.2 API).
+
+    Calls written for 0.2 behave as in 0.2:
+
+    - same parameters, in the same order, with the same defaults
+      (``correct_rotation=True``);
+    - ``output_dir/registered.zarr`` is one plain zarr **v2** array in the
+      input's axis order, readable with zarr 2 and zarr 3;
+    - the result has ``registered_image`` (input axis order), ``output_path``
+      and, with ``return_drifts``, the drift keys of the corrections that
+      were run (``xy_drift``, ``z_drift``, ``rotation_xy``, ``rotation_zx``,
+      ``rotation_zy``), with the 0.2 shapes and signs;
+    - ``crop_output`` only crops when both ``correct_xy`` and ``correct_z``
+      are on;
+    - no drift table or plot is written.
+
+    The computation is the 0.3 engine (one resampling pass, chunk-wise, GPU
+    via torch), so it is faster and fixes the 0.2 rotation and crop bugs; the
+    result can therefore differ from 0.2 by sub-pixel amounts, and more where
+    those bugs applied. The result also holds the new keys of
+    :func:`correct_drift` (``transforms``, ``notes``, ...).
+
+    Every keyword-only option of :func:`correct_drift` is accepted, for
+    example ``voxel_size``, ``device`` or ``max_tile_mb``;
+    ``output_format="ome-zarr"`` writes OME-Zarr instead and
+    ``export_data=True`` writes the drift table and plot.
+
+    See :func:`correct_drift` for the parameters, result and errors.
+    """
+    result = correct_drift(
+        image, axis_order, ref_channel, output_dir, correct_xy, correct_z,
+        correct_rotation, crop_output and correct_xy and correct_z, projection_type,
+        reference_mode, normalize_channels, keep_temp_files, progress_callback,
+        return_drifts, output_format=output_format, export_data=export_data, **options)
+    if return_drifts:
+        ran = {"xy_drift": correct_xy, "z_drift": correct_z,
+               "rotation_xy": correct_rotation, "rotation_zx": correct_rotation,
+               "rotation_zy": correct_rotation}
+        for key, done in ran.items():
+            if not done:
+                result.pop(key, None)
+    return result
+
+
 def register_image_from_file(
     filepath: Union[str, Path],
     axis_order: str = "TZCYX",
     **kwargs,
 ) -> dict[str, Any]:
     """
-    Load an image file and register it with :func:`register_image`.
+    Load an image file and register it with :func:`register_image` (0.2 API,
+    0.2 defaults and output layout).
 
     Parameters
     ----------
@@ -275,13 +399,6 @@ def register_image_from_file(
     **kwargs
         Passed to :func:`register_image`. ``voxel_size`` and ``unit`` are
         taken from the file metadata (OME, ImageJ, OME-Zarr) unless given.
-
-    Raises
-    ------
-    FileNotFoundError
-        If ``filepath`` does not exist.
-    ValueError
-        For unsupported formats, and everything :func:`register_image` raises.
 
     Returns
     -------
@@ -296,6 +413,6 @@ def register_image_from_file(
     return register_image(image, axis_order=axis_order, **kwargs)
 
 
-# Convenience aliases
+# Convenience aliases (0.2)
 fast4dreg = register_image
 register = register_image
