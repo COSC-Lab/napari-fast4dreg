@@ -73,6 +73,7 @@ def correct_drift(
     output_format: str = "ome-zarr",
     output_name: str = "registered",
     export_data: bool = True,
+    export_tiff: bool = False,
 ) -> dict[str, Any]:
     """
     Register a multi-dimensional image with the Fast4DReg algorithm (0.3 API).
@@ -184,6 +185,15 @@ def correct_drift(
     export_data : bool, default True
         Write ``<name>_drifts.csv``, ``<name>_transforms.json`` and
         ``<name>_drift_analysis.png`` to ``output_dir``.
+    export_tiff : bool, default False
+        Also write ``<name>.tif``: a multipage ImageJ hyperstack (TZCYX, one
+        page per plane and channel, voxel size as ImageJ calibration) that
+        opens directly in Fiji/ImageJ. It is written from the zarr output one
+        z-slab at a time, so it works for data larger than memory. ImageJ
+        stores uint8, uint16, int16 and float32; other data types are saved
+        as float32 (int8 as int16, bool as uint8) with a note. Files over 4 GB
+        use the ImageJ layout for large files (Fiji, tifffile and napari read
+        it).
 
     Returns
     -------
@@ -198,7 +208,8 @@ def correct_drift(
           angles in degrees.
         - ``transforms`` (T, 4, 4): drift matrices (physical units, zyx);
           registered(p) = raw_t(A_t @ p).
-        - ``voxel_size``, ``confidence``, ``crop_box``, ``files``, ``device``,
+        - ``voxel_size``, ``confidence``, ``crop_box``, ``files`` (paths of
+          the exported csv / transforms / plot / tiff), ``device``,
           ``memory_mode`` ("whole" or "chunked"), ``elapsed_s``.
         Always:
         - ``notes``: list of warnings issued during the run (empty if none).
@@ -257,6 +268,7 @@ def correct_drift(
         output_format=output_format,
         keep_temp_files=keep_temp_files,
         export_data=export_data,
+        export_tiff=export_tiff,
     )
     while True:
         try:

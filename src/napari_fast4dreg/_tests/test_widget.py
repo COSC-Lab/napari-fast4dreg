@@ -26,6 +26,7 @@ def test_Fast4DReg_widget():
     assert hasattr(widget, 'correct_rotation')
     assert hasattr(widget, 'crop_output')
     assert hasattr(widget, 'export_data')
+    assert hasattr(widget, 'export_tiff') and widget.export_tiff.value is False
     assert hasattr(widget, 'progress_bar')
     assert hasattr(widget, 'run_btn')
     assert hasattr(widget, 'device')

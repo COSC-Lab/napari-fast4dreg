@@ -19,6 +19,7 @@ __all__ = [
     "create_plain_array",
     "create_ome_zarr",
     "read_image",
+    "write_imagej_tiff",
 ]
 
 DIMS_TCZYX = ["t", "c", "z", "y", "x"]
@@ -144,6 +145,86 @@ class LegacyOutput:
         v = np.asarray(value).reshape(shape5).transpose(self.order + self.missing)
         self.arr[tuple(key5[i] for i in self.order)] = v.reshape(
             [shape5[i] for i in self.order])
+
+    def __getitem__(self, key):
+        """Read with a TCZYX (pipeline order) key; integer keys drop their axis."""
+        key = tuple(key) + (slice(None),) * (5 - len(tuple(key)))
+        key5, ints = [], []
+        for i, (k, n) in enumerate(zip(key, self.shape_tczyx)):
+            if isinstance(k, slice):
+                start, stop, _ = k.indices(n)
+                key5.append(slice(start, stop))
+            else:
+                key5.append(slice(int(k), int(k) + 1))
+                ints.append(i)
+        v = np.asarray(self.arr[tuple(key5[i] for i in self.order)])
+        v = v.reshape([key5[i].stop - key5[i].start for i in self.order]
+                      + [1] * len(self.missing))
+        v = v.transpose(np.argsort(self.order + self.missing))
+        return v.squeeze(axis=tuple(ints)) if ints else v
+
+
+# ImageJ stores 8/16-bit integers and 32-bit floats only.
+IMAGEJ_DTYPES = tuple(np.dtype(d) for d in ("uint8", "uint16", "int16", "float32"))
+_TIFF_UNITS = {"micrometer": "um", "micron": "um", "µm": "um", "um": "um",
+               "nanometer": "nm", "nm": "nm", "millimeter": "mm", "mm": "mm",
+               "centimeter": "cm", "cm": "cm", "meter": "m", "m": "m"}
+
+
+def imagej_dtype(dtype):
+    """The data type an ImageJ TIFF stores ``dtype`` as."""
+    dtype = np.dtype(dtype)
+    if dtype in IMAGEJ_DTYPES:
+        return dtype
+    if dtype == np.bool_:
+        return np.dtype("uint8")
+    if dtype == np.int8:
+        return np.dtype("int16")
+    return np.dtype("float32")
+
+
+def write_imagej_tiff(path, read, shape, dtype, *, z_step=1, voxel_size=None, unit=None,
+                      on_timepoint=None):
+    """Write a multipage ImageJ hyperstack (TZCYX), one page per plane and channel.
+
+    ``read(t, z0, z1)`` returns the planes ``z0:z1`` of all channels of
+    timepoint ``t`` as a (C, z1 - z0, Y, X) array; only one such slab is in
+    memory at a time. ``shape`` is (T, C, Z, Y, X). Files larger than 4 GB
+    are written the way ImageJ does (contiguous data after the first page),
+    which Fiji/ImageJ, tifffile and napari read. ``on_timepoint(n)`` is
+    called after each timepoint.
+    """
+    import tifffile
+
+    n_t, n_c, n_z, n_y, n_x = (int(s) for s in shape)
+    out_dtype = imagej_dtype(dtype)
+    z_step = max(1, int(z_step))
+
+    def pages():
+        for t in range(n_t):
+            for z0 in range(0, n_z, z_step):
+                z1 = min(z0 + z_step, n_z)
+                slab = np.asarray(read(t, z0, z1))
+                for z in range(z1 - z0):
+                    for c in range(n_c):
+                        yield np.ascontiguousarray(slab[c, z], dtype=out_dtype)
+            if on_timepoint is not None:
+                on_timepoint(t + 1)
+
+    metadata = {"axes": "TZCYX"}
+    kwargs = {}
+    if voxel_size is not None:
+        vz, vy, vx = (float(v) for v in voxel_size)
+        kwargs["resolution"] = (1.0 / vx, 1.0 / vy)
+        metadata["spacing"] = vz
+        metadata["unit"] = _TIFF_UNITS.get(str(unit).strip().lower(), str(unit)) \
+            if unit else "pixel"
+    with warnings.catch_warnings():
+        warnings.filterwarnings("ignore", message=".*truncating ImageJ file.*")
+        tifffile.imwrite(str(path), pages(), shape=(n_t, n_z, n_c, n_y, n_x),
+                         dtype=out_dtype, imagej=True, photometric="minisblack",
+                         metadata=metadata, **kwargs)
+    return out_dtype
 
 
 def create_ome_zarr(path, shape_tczyx, dtype, *, voxel_size, unit=None,

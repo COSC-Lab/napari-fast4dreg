@@ -201,6 +201,15 @@ class Fast4DRegWidget(Container):
         self.export_data.tooltip = (
             "Also save the measured drift per frame (CSV), the transforms (JSON) and "
             "a drift plot (PNG) to the output folder.")
+        self.export_tiff = create_widget(
+            annotation=bool, label="Also save as multipage TIFF (Fiji)", name="export_tiff",
+            value=False)
+        self.export_tiff.tooltip = (
+            "Also save the registered image as <layer>_registered.tif: an ImageJ "
+            "hyperstack with one page per z-plane and channel (T, Z, C order) and the "
+            "voxel size, which opens directly in Fiji/ImageJ. Written plane by plane, so "
+            "it also works for data larger than memory; needs as much disk space again "
+            "as the uncompressed image.")
 
         self.device = create_widget(
             annotation=str, label="Compute device (GPU / CPU)", name="device",
@@ -253,7 +262,7 @@ class Fast4DRegWidget(Container):
             self.memory_mode, self.multichannel_mode, self.correct_xy, self.correct_z,
             self.correct_rotation, self.rotate_xy, self.rotate_zx, self.rotate_zy,
             self.max_rotation, self.min_axial_planes, self.crop_output, self.export_data,
-            self.status_label, self.progress_bar, self.run_btn,
+            self.export_tiff, self.status_label, self.progress_bar, self.run_btn,
         ])
         self._on_device_changed()
         self._sync_rotation_widgets()
@@ -396,6 +405,7 @@ class Fast4DRegWidget(Container):
             "max_rotation_deg": float(self.max_rotation.value),
             "min_axial_planes": int(self.min_axial_planes.value),
             "export_data": self.export_data.value,
+            "export_tiff": self.export_tiff.value,
             "swap_channels_and_time": self.multichannel_mode.value,
         }
 
@@ -451,7 +461,9 @@ class Fast4DRegWidget(Container):
         else:
             self.status_label.value = f"Registration complete ({total})"
             self.status_label.tooltip = ""
-        show_info(f"Fast4DReg: registered image written to {result['output_path']}")
+        tiff = (result.get("files") or {}).get("tiff")
+        show_info(f"Fast4DReg: registered image written to {result['output_path']}"
+                  + (f" and {tiff}" if tiff else ""))
         if self.viewer is not None:
             self.viewer.add_image(
                 result["registered_image"], name=f"{self._layer_name}_registered",

@@ -71,7 +71,9 @@ from ._io import (
     create_ome_zarr,
     create_plain_array,
     create_volume_array,
+    imagej_dtype,
     parse_voxel_size,
+    write_imagej_tiff,
 )
 from ._resample import SAMPLE_VOXELS, project, resample_volume, tile_grid
 from ._validation import (
@@ -165,6 +167,11 @@ def _run_dask(progress, label, fn, num_workers):
         finally:
             torch.set_num_threads(previous)
 
+    return (yield from _follow_thread(progress, label, target, q))
+
+
+def _follow_thread(progress, label, target, q):
+    """Run ``target`` in a thread; yield progress from the fractions in ``q``."""
     last = -1
     with ThreadPoolExecutor(max_workers=1) as ex:
         fut = ex.submit(target)
@@ -495,6 +502,7 @@ def _run_registration(
     output_format="ome-zarr",
     keep_temp_files=False,
     export_data=True,
+    export_tiff=False,
     swap_channels_and_time=False,
     _state=None,
     _carry_notes=(),
@@ -618,7 +626,7 @@ def _run_registration(
     norm_pass = normalize_channels and len(refs) > 1
     median = projection_type == "median"
     n_stages = (5 + int(norm_pass) + int(median) + int(bool(rot_planes)) * 3
-                + int(bool(rot_planes) and median))
+                + int(bool(rot_planes) and median) + int(bool(export_tiff)))
     progress = _Progress(n_stages)
 
     # ---- chunk plan: every task is bounded by ~one block / tile ---------------
@@ -969,6 +977,33 @@ def _run_registration(
         exported = progress.event(0.5, "Exported drift table, transforms and plot")
         yield exported
         yield from flush_notes(exported)
+
+    if export_tiff:
+        # ImageJ hyperstack (TZCYX), one page per plane and channel, read from
+        # the output store one z-slab at a time (aligned to its z chunks).
+        files["tiff"] = output_dir / f"{output_name}.tif"
+        tiff_t, tiff_c = (n_c, n_t) if swap_channels_and_time else (n_t, n_c)
+        tiff_dtype = imagej_dtype(dtype)
+        if tiff_dtype != dtype:
+            note(f"ImageJ TIFF cannot store {dtype} data; {files['tiff'].name} is saved "
+                 f"as {tiff_dtype} (the zarr output keeps {dtype}).")
+        chunk_z = out_inner[0] if output_format == "ome-zarr" else tile[0]
+        slab_plane = tiff_c * out_shape[1] * out_shape[2] * dtype.itemsize
+        slab_limit = max(256 * MiB, free_memory_bytes() * 0.25)
+        z_step = int(max(1, min(chunk_z, out_shape[0], slab_limit // slab_plane)))
+
+        def read_slab(t, z0, z1):
+            return out_arr[:, t, z0:z1] if swap_channels_and_time else out_arr[t, :, z0:z1]
+
+        q = queue.Queue()
+        yield from _follow_thread(
+            progress, f"Writing multipage TIFF {files['tiff'].name}",
+            lambda: write_imagej_tiff(
+                files["tiff"], read_slab, (tiff_t, tiff_c, *out_shape), dtype,
+                z_step=z_step, voxel_size=voxel if voxel_known else None,
+                unit=unit if voxel_known else None,
+                on_timepoint=lambda n: q.put(n / tiff_t)), q)
+        yield from flush_notes(progress.event(0.0, ""))
 
     if not keep_temp_files:
         shutil.rmtree(tmp, ignore_errors=True)
